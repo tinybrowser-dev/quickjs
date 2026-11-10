@@ -32099,6 +32099,32 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
     return JS_UNDEFINED;
 }
 
+/* The script or module whose base URL a dynamic import() in this frame
+   resolves against. Eval code is compiled under the fixed name "<input>" and
+   carries no reference to the script that invoked eval, so walk out of the
+   eval frames to the nearest enclosing script or module. A function defined
+   in eval code and called later walks out of the caller's frame instead,
+   which is the script the import() expression runs in. */
+static JSAtom js_dynamic_import_basename(JSContext *ctx)
+{
+    JSAtom input_atom = JS_NewAtom(ctx, "<input>");
+    JSAtom name;
+    int level;
+
+    if (input_atom == JS_ATOM_NULL)
+        return JS_ATOM_NULL;
+    for (level = 0; ; level++) {
+        name = JS_GetScriptOrModuleName(ctx, level);
+        if (name == JS_ATOM_NULL)
+            break;
+        if (name != input_atom)
+            break;
+        JS_FreeAtom(ctx, name);
+    }
+    JS_FreeAtom(ctx, input_atom);
+    return name;
+}
+
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options)
 {
@@ -32108,7 +32134,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     JSValue attributes_obj = JS_UNDEFINED;
     JSValue args[5];
 
-    basename = JS_GetScriptOrModuleName(ctx, 0);
+    basename = js_dynamic_import_basename(ctx);
     if (basename == JS_ATOM_NULL)
         basename_val = JS_NULL;
     else
