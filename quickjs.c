@@ -11911,8 +11911,25 @@ static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
         if (likely((prs->flags & JS_PROP_TMASK) == 0))
             return js_dup(pr->u.value);
     }
+    /* The global object's prototype chain can hold a proxy (the Window
+       named properties object), and a proxy's [[Get]] trap returns
+       undefined for a property it does not have, which is indistinguishable
+       from a property whose value is undefined. Resolve the binding the way
+       the object environment record does: [[HasProperty]] decides whether
+       the name exists, and only then [[Get]] reads it
+       (<https://tc39.es/ecma262/#sec-object-environment-records-hasbinding>). */
+    {
+        int ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+        if (ret < 0)
+            return JS_EXCEPTION;
+        if (!ret) {
+            if (throw_ref_error)
+                return JS_ThrowReferenceErrorNotDefined(ctx, prop);
+            return JS_UNDEFINED;
+        }
+    }
     return JS_GetPropertyInternal(ctx, ctx->global_obj, prop,
-                                 ctx->global_obj, throw_ref_error);
+                                 ctx->global_obj, false);
 }
 
 /* construct a reference to a global variable */
