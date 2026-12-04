@@ -256,12 +256,8 @@ typedef struct JSMallocState {
     void *opaque; /* user opaque */
 } JSMallocState;
 
-/* Small-block "arena" allocator.
-   js_{malloc,free,realloc,calloc}_rt serve allocations up to ~512
-   bytes from size-classed 4KB arenas carved out of the underlying
-   JSMallocFunctions allocator, so the backing allocator (system malloc,
-   mimalloc, ...) sees roughly one request per arena refill instead of one per
-   object. */
+// small blocks are allocated from 4 kB arenas, large blocks from the
+// backing allocator
 
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
@@ -278,27 +274,19 @@ typedef struct JSMallocState {
 #endif
 
 #if defined(__SANITIZE_ADDRESS__) || defined(FORCE_GC_AT_MALLOC)
-/* Route every allocation through the backing malloc so each block is seen
-   individually: ASan can then poison a freed block, and a GC-stress build
-   (FORCE_GC_AT_MALLOC) exposes prematurely-freed objects instead of the pool
-   silently recycling them. */
+// one allocation per block, so ASan and GC stress tests catch use-after-free
 #define JS_ARENA_LARGE_BLOCKS_ONLY 1
 #else
 #define JS_ARENA_LARGE_BLOCKS_ONLY 0
 #endif
 
-/* 8-byte header preceding every user allocation. It carries the allocator
-   bookkeeping (block_idx/free_next + block_size_idx) and, the
-   GC/refcount fields (gc_obj_type/mark/ref_count) that would otherwise sit in
-   the object body. The 8-byte size keeps user_data JS_ARENA_ALIGN-aligned. */
+// precedes every allocation; holds the GC fields, not the object itself
 typedef struct JSMallocBlockHeader {
     union {
         uint16_t block_idx;   /* JS_ARENA_FREE_NIL => large or zero-size block */
         uint16_t free_next;   /* next free block index while on a free list */
     } u;
     uint8_t  block_size_idx;
-    /* GC/refcount header merged into the allocator header:
-       the object body keeps only JSGCObjectHeader.link (no ref_count/flags). */
     uint8_t  gc_obj_type : 7; /* JSGCObjectTypeEnum for GC objects */
     uint8_t  mark : 1;        /* used by the cycle collector */
     int      ref_count;
@@ -464,11 +452,7 @@ typedef struct JSStackFrame {
     /* only used in generators. Current stack pointer value. NULL if
        the function is running. */
     JSValue *cur_sp;
-    /* only set for coroutine frames (async function / generator /
-       async generator): the GC object owning this heap-allocated frame,
-       NULL for ordinary C-stack frames. Lets a var_ref capturing one of
-       the coroutine's locals keep the (suspended) coroutine reachable by
-       the cycle collector. */
+    // GC object that owns the frame of a generator or async function, else NULL
     struct JSGCObjectHeader *cur_gc_obj;
 } JSStackFrame;
 
@@ -485,9 +469,7 @@ typedef enum {
    reference count that can reference other GC objects. JS Objects are
    a particular type of GC object. */
 struct JSGCObjectHeader {
-    /* ref_count/gc_obj_type/mark live in the allocator block header (js_rc(p),
-       the 8 bytes before every allocation); only the GC list link remains in
-       the object body. */
+    // ref_count, gc_obj_type and mark are in the JSMallocBlockHeader
     struct list_head link;
 };
 
@@ -496,19 +478,9 @@ typedef struct JSVarRef {
     uint8_t is_detached;
     uint8_t is_lexical; /* only used with global variables */
     uint8_t is_const; /* only used with global variables */
-    /* Set at creation for an open var_ref that captures a local of a
-       coroutine (async function / generator / async generator): such a
-       var_ref holds a counted reference to that coroutine's GC object and
-       is itself a GC object, so the cycle collector can see the closure ->
-       var_ref -> coroutine edge and keep the suspended coroutine (hence the
-       captured variable it points into) alive. The coroutine is recovered
-       as stack_frame->cur_gc_obj (valid while open). The flag says whether
-       this var_ref holds that reference; it is NOT rederived from
-       cur_gc_obj at read time. For a generator, cur_gc_obj is only set
-       after the initial resume: the var_refs created before that (mapped
-       `arguments`, closures in parameter initialisers) are adopted by
-       async_func_set_gc_obj(). Cleared when the var_ref is detached; the
-       ref is released on detach/free. */
+    // true if the var_ref holds a reference to the generator or async function
+    // that owns stack_frame. Generators set cur_gc_obj on the first resume;
+    // async_func_set_gc_obj() takes care of var_refs created before that.
     uint8_t is_coro;
     JSValue *pvalue; /* pointer to the value, either on the stack or
                         to 'value' */
@@ -521,17 +493,22 @@ typedef struct JSVarRef {
     };
 } JSVarRef;
 
-/* Accessors for the reference count and GC mark/type. These fields live in the
-   arena block header (the 8 bytes before every allocation, reached via
-   js_rc()), not in the object body. The macros yield lvalues, and the argument
-   is always the object/header pointer (whose address equals the GC header's,
-   since the header is the first member). */
+// ref_count, gc_obj_type and mark are in the JSMallocBlockHeader before |p|
 static inline JSMallocBlockHeader *js_rc(const void *p) {
     return (JSMallocBlockHeader *)((uint8_t *)(uintptr_t)p - offsetof(JSMallocBlockHeader, user_data));
 }
 #define JS_REF_COUNT(p) (js_rc(p)->ref_count)
 #define JS_GC_TYPE(p)   (js_rc(p)->gc_obj_type)
 #define JS_GC_MARK(p)   (js_rc(p)->mark)
+
+// With QJS_ENABLE_REF_COUNT_SATURATION, counts that reach INT_MAX stay there.
+#ifdef QJS_ENABLE_REF_COUNT_SATURATION
+#define JS_REF_COUNT_INC(p) (JS_REF_COUNT(p) += (JS_REF_COUNT(p) != INT_MAX))
+#define JS_REF_COUNT_DEC(p) (JS_REF_COUNT(p) -= (JS_REF_COUNT(p) != INT_MAX))
+#else
+#define JS_REF_COUNT_INC(p) (++JS_REF_COUNT(p))
+#define JS_REF_COUNT_DEC(p) (--JS_REF_COUNT(p))
+#endif
 
 /* bigint */
 typedef int32_t js_slimb_t;
@@ -1665,9 +1642,7 @@ static JSValue js_number(double d)
         return js_float64(d);
 }
 
-/* If v is a number (int or float64), store it as a double and return true.
-   Used by the interpreter arithmetic fast paths to handle mixed int/float
-   operands inline instead of falling back to the slow path. */
+// true if |v| is a number, stored in |*pd| as a double
 static inline bool js_arith_to_float64(JSValue v, double *pd)
 {
     uint32_t tag = JS_VALUE_GET_TAG(v);
@@ -1700,7 +1675,7 @@ static JSValue js_dup(JSValueConst v)
 {
     if (JS_VALUE_HAS_REF_COUNT(v)) {
         void *p = JS_VALUE_GET_PTR(v);
-        JS_REF_COUNT(p)++;
+        JS_REF_COUNT_INC(p);
     }
     return unsafe_unconst(v);
 }
@@ -1985,20 +1960,16 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
     size_t total_size = ((n + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1)) +
         sizeof(JSMallocBlockHeader);
     if (!JS_ARENA_LARGE_BLOCKS_ONLY && total_size <= JS_ARENA_MAX_SMALL_SIZE) {
-        /* Small blocks are carved from recycled (dirty) arena memory, so they
-           must be zeroed explicitly. */
+        // arena memory is reused, zero it
         void *ptr = js_arena_malloc(rt, n);
         if (unlikely(!ptr))
             return NULL;
         return memset(ptr, 0, n);
     }
-    /* Large blocks come straight from the backing allocator, so let js_calloc
-       do the zeroing. */
     return arena_calloc_large(rt, n);
 }
 
-/* free any arenas still mapped at runtime teardown (normally none: empty
-   arenas are released eagerly as their last block is freed) */
+// normally a no-op, empty arenas are freed eagerly
 static void js_arena_free_all(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
@@ -2702,7 +2673,7 @@ static inline void js_free_string0(JSRuntime *rt, JSString *str);
 /* same as JS_FreeValueRT() but faster */
 static inline void js_free_string(JSRuntime *rt, JSString *str)
 {
-    if (--JS_REF_COUNT(str) <= 0)
+    if (JS_REF_COUNT_DEC(str) <= 0)
         js_free_string0(rt, str);
 }
 
@@ -3077,7 +3048,7 @@ static void js_free_modules(JSContext *ctx, JSFreeModuleEnum flag)
 
 JSContext *JS_DupContext(JSContext *ctx)
 {
-    JS_REF_COUNT(ctx)++;
+    JS_REF_COUNT_INC(ctx);
     return ctx;
 }
 
@@ -3142,7 +3113,7 @@ void JS_FreeContext(JSContext *ctx)
     JSRuntime *rt = ctx->rt;
     int i;
 
-    if (--JS_REF_COUNT(ctx) > 0)
+    if (JS_REF_COUNT_DEC(ctx) > 0)
         return;
     assert(JS_REF_COUNT(ctx) == 0);
 
@@ -3605,7 +3576,7 @@ JSAtom JS_DupAtomRT(JSRuntime *rt, JSAtom v)
 
     if (!__JS_AtomIsConst(v)) {
         p = rt->atom_array[v];
-        JS_REF_COUNT(p)++;
+        JS_REF_COUNT_INC(p);
     }
     return v;
 }
@@ -3618,7 +3589,7 @@ JSAtom JS_DupAtom(JSContext *ctx, JSAtom v)
     if (!__JS_AtomIsConst(v)) {
         rt = ctx->rt;
         p = rt->atom_array[v];
-        JS_REF_COUNT(p)++;
+        JS_REF_COUNT_INC(p);
     }
     return v;
 }
@@ -3684,7 +3655,7 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
             i = js_get_atom_index(rt, str);
             /* reduce string refcount and increase atom's unless constant */
             if (__JS_AtomIsConst(i))
-                JS_REF_COUNT(str)--;
+                JS_REF_COUNT_DEC(str);
             return i;
         }
         /* try and locate an already registered atom */
@@ -3704,7 +3675,7 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
                 p->len == len &&
                 js_string_memcmp(p, str, len) == 0) {
                 if (!__JS_AtomIsConst(i))
-                    JS_REF_COUNT(p)++;
+                    JS_REF_COUNT_INC(p);
                 goto done;
             }
             i = p->hash_next;
@@ -3868,7 +3839,7 @@ static JSAtom __JS_FindAtom(JSRuntime *rt, const char *str, size_t len,
             p->is_wide_char == 0 &&
             memcmp(str8(p), str, len) == 0) {
             if (!__JS_AtomIsConst(i))
-                JS_REF_COUNT(p)++;
+                JS_REF_COUNT_INC(p);
             return i;
         }
         i = p->hash_next;
@@ -3921,7 +3892,7 @@ static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)
     JSAtomStruct *p;
 
     p = rt->atom_array[i];
-    if (--JS_REF_COUNT(p) > 0)
+    if (JS_REF_COUNT_DEC(p) > 0)
         return;
     JS_FreeAtomStruct(rt, p);
 }
@@ -4568,7 +4539,7 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
         slice = (void *)&q[1];
         slice->parent = p;
         slice->start = start << p->is_wide_char; // chars -> bytes
-        JS_REF_COUNT(p)++;
+        JS_REF_COUNT_INC(p);
         return JS_MKPTR(JS_TAG_STRING, q);
     }
     if (p->is_wide_char) {
@@ -5183,6 +5154,7 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
         *plen = str_new->len;
     return (const char *)str8(str_new);
 fail:
+    JS_FreeValue(ctx, val);
     if (plen)
         *plen = 0;
     return NULL;
@@ -5812,8 +5784,7 @@ static inline JSShape *get_shape_from_alloc(void *sh_alloc, size_t hash_size)
     return (JSShape *)sh_alloc; /* shape sits at the allocation start */
 }
 
-/* one-past-the-end of the hash bucket array; buckets are addressed as
-   prop_hash_end(sh)[-h - 1] for h in [0, prop_hash_mask], in BOTH layouts. */
+// buckets are prop_hash_end(sh)[-h - 1] for h in [0, prop_hash_mask]
 static inline uint32_t *prop_hash_end(JSShape *sh)
 {
     return sh->hash_table + sh->prop_hash_mask + 1;
@@ -5949,8 +5920,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     if (proto)
         js_dup(JS_MKPTR(JS_TAG_OBJECT, proto));
     sh->proto = proto;
-    /* prop_hash_mask must be set before prop_hash_end(sh) is used, as the hash
-       location depends on it in the merged-header layout. */
+    // prop_hash_end() depends on prop_hash_mask
     sh->prop_hash_mask = hash_size - 1;
     memset(prop_hash_end(sh) - hash_size, 0, sizeof(prop_hash_end(sh)[0]) *
            hash_size);
@@ -6057,7 +6027,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
 
 static JSShape *js_dup_shape(JSShape *sh)
 {
-    JS_REF_COUNT(sh)++;
+    JS_REF_COUNT_INC(sh);
     return sh;
 }
 
@@ -6083,7 +6053,7 @@ static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 
 static void js_free_shape(JSRuntime *rt, JSShape *sh)
 {
-    if (unlikely(--JS_REF_COUNT(sh) <= 0)) {
+    if (unlikely(JS_REF_COUNT_DEC(sh) <= 0)) {
         js_free_shape0(rt, sh);
     }
 }
@@ -6127,12 +6097,9 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
             return -1;
         sh = get_shape_from_alloc(sh_alloc, new_hash_size);
         list_del(&old_sh->header.link);
-        /* copy the shape header, then the properties. Their location relative
-           to the struct differs by layout, so copy via get_shape_prop(). */
         memcpy(sh, old_sh, sizeof(JSShape));
         list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
-        /* the GC/refcount fields live in the block header, not the struct, so
-           the memcpy above did not carry them: transfer them explicitly */
+        // memcpy() doesn't copy the block header
         JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
         JS_GC_TYPE(sh) = JS_GC_TYPE(old_sh);
         JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
@@ -6199,14 +6166,12 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     list_del(&old_sh->header.link);
     memcpy(sh, old_sh, sizeof(JSShape));
     list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
-    /* the GC/refcount fields live in the block header, not the struct, so the
-       memcpy above did not carry them: transfer them explicitly */
+    // memcpy() doesn't copy the block header
     JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
     JS_GC_TYPE(sh) = JS_GC_TYPE(old_sh);
     JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
 
-    /* set the new hash mask before prop_hash_end()/get_shape_prop() are used,
-       as their locations depend on it in the merged-header layout */
+    // prop_hash_end() and get_shape_prop() depend on prop_hash_mask
     sh->prop_hash_mask = new_hash_mask;
     memset(prop_hash_end(sh) - new_hash_size, 0,
            sizeof(prop_hash_end(sh)[0]) * new_hash_size);
@@ -7132,9 +7097,7 @@ static inline JSShapeProperty *find_own_property(JSProperty **ppr,
     return NULL;
 }
 
-/* Release a counted reference an open var_ref held on the coroutine
-   (async function / generator / async generator) owning the frame it
-   points into. */
+// releases the reference an open var_ref holds on its coroutine
 static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro)
 {
     switch (JS_GC_TYPE(coro)) {
@@ -7153,7 +7116,7 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
 {
     if (var_ref) {
         assert(JS_REF_COUNT(var_ref) > 0);
-        if (--JS_REF_COUNT(var_ref) == 0) {
+        if (JS_REF_COUNT_DEC(var_ref) == 0) {
             if (var_ref->is_detached) {
                 JS_FreeValueRT(rt, var_ref->value);
                 remove_gc_object(&var_ref->header);
@@ -7161,8 +7124,6 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
                 JSStackFrame *sf = var_ref->stack_frame;
                 assert(sf->var_refs[var_ref->var_ref_idx] == var_ref);
                 sf->var_refs[var_ref->var_ref_idx] = NULL;
-                /* an open coroutine var_ref is itself a GC object and holds
-                   a counted ref to its coroutine (sf->cur_gc_obj) */
                 if (var_ref->is_coro) {
                     js_release_coro(rt, sf->cur_gc_obj);
                     remove_gc_object(&var_ref->header);
@@ -7265,9 +7226,7 @@ static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
         if (var_refs) {
             for(i = 0; i < b->closure_var_count; i++) {
                 JSVarRef *var_ref = var_refs[i];
-                /* Detached var_refs are GC objects; open var_refs are GC
-                   objects only when they capture a coroutine local (see
-                   get_var_ref). Only those may be marked. */
+                // open var_refs are only GC objects if is_coro is set
                 if (var_ref && (var_ref->is_detached || var_ref->is_coro)) {
                     mark_func(rt, &var_ref->header);
                 }
@@ -7479,7 +7438,7 @@ void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
     if (JS_VALUE_HAS_REF_COUNT(v)) {
         void *p = JS_VALUE_GET_PTR(v);
-        if (--JS_REF_COUNT(p) <= 0) {
+        if (JS_REF_COUNT_DEC(p) <= 0) {
             js_free_value_rt(rt, v);
         }
     }
@@ -7606,10 +7565,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                 /* the var_ref owns its value */
                 JS_MarkValue(rt, *var_ref->pvalue, mark_func);
             } else {
-                /* open var_ref: the value lives in the coroutine's frame
-                   and is marked by the coroutine itself; only keep that
-                   coroutine reachable. (Open var_refs are GC objects only
-                   when they capture a coroutine local.) */
+                // the coroutine marks the value
                 assert(var_ref->is_coro);
                 mark_func(rt, var_ref->stack_frame->cur_gc_obj);
             }
@@ -7646,7 +7602,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
 static void gc_decref_child(JSRuntime *rt, JSGCObjectHeader *p)
 {
     assert(JS_REF_COUNT(p) > 0);
-    JS_REF_COUNT(p)--;
+    JS_REF_COUNT_DEC(p);
     if (JS_REF_COUNT(p) == 0 && JS_GC_MARK(p) == 1) {
         list_del(&p->link);
         list_add_tail(&p->link, &rt->tmp_obj_list);
@@ -7677,7 +7633,7 @@ static void gc_decref(JSRuntime *rt)
 
 static void gc_scan_incref_child(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    JS_REF_COUNT(p)++;
+    JS_REF_COUNT_INC(p);
     if (JS_REF_COUNT(p) == 1) {
         /* ref_count was 0: remove from tmp_obj_list and add at the
            end of gc_obj_list */
@@ -7689,7 +7645,7 @@ static void gc_scan_incref_child(JSRuntime *rt, JSGCObjectHeader *p)
 
 static void gc_scan_incref_child2(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    JS_REF_COUNT(p)++;
+    JS_REF_COUNT_INC(p);
 }
 
 static void gc_scan(JSRuntime *rt)
@@ -8657,8 +8613,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     if (JS_IsUndefined(ctx->error_back_trace))
         ctx->error_back_trace = js_dup(stack);
     if (has_filter_func) {
-        /* Error.captureStackTrace(target, ...): install an own data property
-           on the (possibly non-Error) target, shadowing the accessor */
+        // Error.captureStackTrace(): own property, target need not be an Error
         JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
                                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     } else if (can_store_error_stack(error_obj)) {
@@ -8996,7 +8951,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
         return true;
     if (p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])) {
         if (throw_flag) {
-            JS_ThrowTypeError(ctx, "'Immutable prototype object \'Object.prototype\' cannot have their prototype set'");
+            JS_ThrowTypeError(ctx, "immutable prototype object 'Object.prototype' cannot have its prototype set");
             return -1;
         }
         return false;
@@ -9558,10 +9513,8 @@ static JSValue JS_ThrowTypeErrorPrivateNotFound(JSContext *ctx, JSAtom atom)
                                  atom);
 }
 
-/* Per the nonextensible-applies-to-private proposal, private fields cannot
-   be added to non-extensible objects. Note that a Proxy's JSObject stays
-   extensible (its trap reflects the target), so private fields can still be
-   stamped onto Proxies. */
+// nonextensible-applies-to-private proposal; note that proxy objects are
+// always extensible
 static int JS_DefinePrivateField(JSContext *ctx, JSValueConst obj,
                                  JSValue name, JSValue val)
 {
@@ -10087,10 +10040,7 @@ retry:
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
             if (em && em->get_own_property) {
                 if (flags_only) {
-                    /* Call the exotic handler with a temporary desc,
-                       extract flags, and free the values. For Proxy
-                       objects, the JS trap runs regardless, so the
-                       dup+free overhead is negligible. */
+                    // not worth optimizing, proxy traps are slow anyway
                     JSPropertyDescriptor d;
                     int ret = em->get_own_property(ctx, &d,
                                                    JS_MKPTR(JS_TAG_OBJECT, p), prop);
@@ -10114,9 +10064,7 @@ static int JS_GetOwnPropertyInternal(JSContext *ctx, JSPropertyDescriptor *desc,
     return JS_GetOwnPropertyInternal2(ctx, desc, p, prop, NULL);
 }
 
-/* Same as JS_GetOwnPropertyInternal but only returns flags, not
-   value/getter/setter. Avoids unnecessary js_dup() for callers that
-   only need the property flags. */
+// like JS_GetOwnPropertyInternal() but only returns the flags
 static int JS_GetOwnPropertyFlagsInternal(JSContext *ctx, int *pflags,
                                           JSObject *p, JSAtom prop)
 {
@@ -10931,13 +10879,9 @@ retry:
                         if (ret < 0)
                             goto fail;
                     typed_array_oob:
-                        /* [[Set]] (10.4.5.5): an out-of-bounds or non-canonical
-                           integer index only coerces the value (step i, via
-                           TypedArraySetElement) when the receiver is the typed
-                           array itself. With any other receiver the invalid
-                           index is dropped (step ii) without evaluating the
-                           value. p is the receiver object (NULL for a primitive
-                           receiver), p1 is the typed array. */
+                        // [[Set]] (10.4.5.5): evaluate the value only if the
+                        // receiver |p| is the typed array |p1|; |p| is NULL if
+                        // the receiver is a primitive
                         if (p == p1) {
                             // evaluate value for side effects
                             if (p1->class_id == JS_CLASS_BIG_INT64_ARRAY ||
@@ -11287,7 +11231,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
             ta_out_of_bound:
                 if (typed_array_is_oob(p))
                     if (flags & JS_PROP_DEFINE_PROPERTY)
-                        return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bound numeric index");
+                        return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bounds numeric index");
                 return true; // per spec: no OOB exception
             }
             p->u.array.u.double_ptr[idx] = d;
@@ -11805,7 +11749,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                 }
                 if (!ret) {
                     JS_FreeValue(ctx, num);
-                    return JS_ThrowTypeErrorOrFalse(ctx, flags, "non integer index in typed array");
+                    return JS_ThrowTypeErrorOrFalse(ctx, flags, "non-integer index in typed array");
                 }
                 ret = JS_NumberIsNegativeOrMinusZero(ctx, num);
                 JS_FreeValue(ctx, num);
@@ -11819,7 +11763,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
             /* if the typed array is detached, p->u.array.count = 0 */
             if (idx >= p->u.array.count) {
             typed_array_oob:
-                return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bound index in typed array");
+                return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bounds index in typed array");
             }
             prop_flags = get_prop_flags(flags, JS_PROP_ENUMERABLE | JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
             if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET) ||
@@ -12557,7 +12501,7 @@ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
             if (JS_VALUE_GET_TAG(ret) != JS_TAG_OBJECT)
                 return ret;
             JS_FreeValue(ctx, ret);
-            return JS_ThrowTypeError(ctx, "toPrimitive");
+            return JS_ThrowTypeError(ctx, "cannot convert object to primitive value");
         }
     }
     if (hint != HINT_STRING)
@@ -12584,7 +12528,7 @@ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
             JS_FreeValue(ctx, method);
         }
     }
-    JS_ThrowTypeError(ctx, "toPrimitive");
+    JS_ThrowTypeError(ctx, "cannot convert object to primitive value");
 exception:
     JS_FreeValue(ctx, val);
     return JS_EXCEPTION;
@@ -13035,8 +12979,7 @@ static JSBigInt *js_bigint_new(JSContext *ctx, int len)
 static JSBigInt *js_bigint_set_si(JSBigIntBuf *buf, js_slimb_t a)
 {
     JSBigInt *r = (JSBigInt *)buf->big_int_buf;
-    /* r points into a stack JSBigIntBuf, not an arena block, so it has no
-       block-header ref_count slot; this temp is never refcounted/freed. */
+    // stack allocated; has no ref_count and is never freed
     r->len = 1;
     r->tab[0] = a;
     return r;
@@ -16142,10 +16085,7 @@ static no_inline __exception int js_binary_logic_slow(JSContext *ctx,
         JSBigInt *p1, *p2, *r;
         JSBigIntBuf buf1, buf2;
     slow_big_int:
-        /* buf2 is zero-initialized here (after the label, so it also runs on
-           the goto slow_big_int paths) to silence a -Wmaybe-uninitialized
-           false positive: GCC cannot prove buf2 is initialized through the
-           inlined js_bigint_get_si_sat() -> js_bigint_sign() read below. */
+        // silence -Wmaybe-uninitialized false positive
         memset(&buf2, 0, sizeof(buf2));
         if (JS_VALUE_GET_TAG(op1) == JS_TAG_SHORT_BIG_INT)
             p1 = js_bigint_set_short(&buf1, op1);
@@ -17053,9 +16993,7 @@ static void js_mapped_arguments_mark(JSRuntime *rt, JSValueConst val,
         int i;
         if (var_refs) {
             for(i = 0; i < p->u.array.count; i++) {
-                /* mapped arguments hold a counted ref to each var_ref; the
-                   ones that are GC objects (detached, or open capturing a
-                   coroutine local) must be marked, like the other holders */
+                // only detached and coroutine var_refs are GC objects
                 JSVarRef *vr = var_refs[i];
                 if (vr && (vr->is_detached || vr->is_coro))
                     mark_func(rt, &vr->header);
@@ -17623,12 +17561,8 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
     sp[-1] = value;
     sp[0] = js_bool(done);
     if (done) {
-        /* Iterator exhausted via {done:true}: drop the iterator object (stack
-           layout at the for-await `next` call is iter_obj,next,catch_offset,result
-           so iter_obj is sp[-4]) so the trailing OP_iterator_close skips calling
-           return(). Mirrors js_for_of_next, which nulls the iterator on done.
-           Per spec AsyncIteratorClose must NOT run on normal completion. This op
-           is emitted only by the for-await-of loop, so the layout is fixed. */
+        // stack: iter_obj next catch_offset result. Clear iter_obj so
+        // OP_iterator_close doesn't call return() on normal completion.
         JS_FreeValue(ctx, sp[-4]);
         sp[-4] = JS_UNDEFINED;
     }
@@ -17901,7 +17835,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref = sf->var_refs[var_ref_idx];
         if (var_ref) {
             /* reference to the already created local variable */
-            JS_REF_COUNT(var_ref)++;
+            JS_REF_COUNT_INC(var_ref);
             return var_ref;
         }
 
@@ -17917,23 +17851,15 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref->stack_frame = sf;
         sf->var_refs[var_ref_idx] = var_ref;
         var_ref->pvalue = pvalue;
-        /* If this local belongs to a coroutine (async function, generator or
-           async generator), keep the coroutine reachable for as long as a
-           closure references the variable: make the open var_ref a GC object
-           holding a counted reference to the coroutine (sf->cur_gc_obj).
-           Otherwise (ordinary C-stack frame, cur_gc_obj == NULL) the running
-           function is a GC root and no extra bookkeeping is needed. Snapshot
-           the decision in is_coro now (cur_gc_obj may become non-NULL later);
-           the coroutine itself is recovered via stack_frame->cur_gc_obj. */
+        // keep the coroutine alive while a closure references its local
         var_ref->is_coro = (sf->cur_gc_obj != NULL);
         if (sf->cur_gc_obj) {
-            JS_REF_COUNT(sf->cur_gc_obj)++;
+            JS_REF_COUNT_INC(sf->cur_gc_obj);
             add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
         }
         return var_ref;
     } else {
-        /* Variable is not captured (e.g., from eval closures on uncaptured vars).
-           Create a detached var_ref that holds a copy of the value. */
+        // not captured, e.g. from eval; copy the value
         var_ref = js_malloc(ctx, sizeof(JSVarRef));
         if (!var_ref)
             return NULL;
@@ -17980,7 +17906,7 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
             case JS_CLOSURE_REF:
             case JS_CLOSURE_GLOBAL_REF:
                 var_ref = cur_var_refs[cv->var_idx];
-                JS_REF_COUNT(var_ref)++;
+                JS_REF_COUNT_INC(var_ref);
                 break;
             default:
                 abort();
@@ -18098,7 +18024,7 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
             parent_class = js_dup(ctx->function_proto);
         } else {
             if (!JS_IsConstructor(ctx, parent_class)) {
-                JS_ThrowTypeError(ctx, "parent class must be constructor");
+                JS_ThrowTypeError(ctx, "parent class must be a constructor");
                 goto fail;
             }
             parent_proto = JS_GetProperty(ctx, parent_class, JS_ATOM_prototype);
@@ -18176,22 +18102,16 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
 static void close_var_ref(JSRuntime *rt, JSVarRef *var_ref)
 {
     JSGCObjectHeader *coro;
-    /* Already closed. This can happen during reentrant coroutine teardown:
-       closing one var_ref can drop the coroutine's refcount to zero and
-       re-enter close_var_refs on the same frame. Once detached, the union
-       holds 'value' rather than stack_frame, so we must not touch it. */
+    // closing a var_ref can free the coroutine and re-enter close_var_refs()
     if (var_ref->is_detached)
         return;
-    /* Read the coroutine (if any) before js_dup() overwrites the union
-       member that aliases stack_frame with 'value'. */
+    // before |value| overwrites |stack_frame|, they share a union
     coro = var_ref->is_coro ? var_ref->stack_frame->cur_gc_obj : NULL;
     var_ref->value = js_dup(*var_ref->pvalue);
     var_ref->pvalue = &var_ref->value;
     /* the reference is no longer to a local variable */
     var_ref->is_detached = true;
     var_ref->is_coro = false;
-    /* an open coroutine var_ref is already a GC object and holds a
-       reference to its coroutine; drop it now that it is detached. */
     if (coro)
         js_release_coro(rt, coro);
     else
@@ -19508,7 +19428,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     goto exception;
                 if (opcode == OP_make_var_ref_ref) {
                     var_ref = var_refs[idx];
-                    JS_REF_COUNT(var_ref)++;
+                    JS_REF_COUNT_INC(var_ref);
                 } else {
                     var_ref = get_var_ref(ctx, sf, idx, opcode == OP_make_arg_ref);
                     if (!var_ref)
@@ -21612,7 +21532,7 @@ static void async_func_set_gc_obj(JSRuntime *rt, JSAsyncFunctionState *s,
         JSVarRef *var_ref = sf->var_refs[i];
         if (var_ref && !var_ref->is_coro) {
             var_ref->is_coro = true;
-            JS_REF_COUNT(gc_obj)++;
+            JS_REF_COUNT_INC(gc_obj);
             add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
         }
     }
@@ -21875,7 +21795,7 @@ static void js_async_function_free0(JSRuntime *rt, JSAsyncFunctionData *s)
 
 static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s)
 {
-    if (--JS_REF_COUNT(s) == 0) {
+    if (JS_REF_COUNT_DEC(s) == 0) {
         js_async_function_free0(rt, s);
     }
 }
@@ -21919,7 +21839,7 @@ static int js_async_function_resolve_create(JSContext *ctx,
             return -1;
         }
         p = JS_VALUE_GET_OBJ(resolving_funcs[i]);
-        JS_REF_COUNT(s)++;
+        JS_REF_COUNT_INC(s);
         p->u.async_function_data = s;
     }
     return 0;
@@ -22048,8 +21968,7 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
     }
     s->is_active = true;
-    /* the body runs immediately (up to the first await), so the frame must
-       already know its owning coroutine to root captured locals */
+    // the body runs up to the first await right away and can create closures
     s->func_state.frame.cur_gc_obj = &s->header;
 
     if (!js_async_function_resume(ctx, s))
@@ -22701,8 +22620,6 @@ typedef struct JSFunctionDef {
 
     int eval_type; /* only valid if is_eval = true */
 
-    /* Pack all boolean flags together as 1-bit fields to reduce struct size
-    while avoiding padding and compiler deoptimization. */
     bool is_eval : 1; /* true if eval code */
     bool is_global_var : 1; /* true if variables are not defined locally:
                            eval global, eval module or non strict eval */
@@ -23011,8 +22928,7 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
     backtrace_flags = 0;
     if (s->cur_func && s->cur_func->backtrace_barrier)
         backtrace_flags = JS_BACKTRACE_FLAG_SINGLE_LEVEL;
-    /* s->col_num is not advanced during token scanning, so derive the column
-       as the 1-based offset of the token from the start of its line. */
+    // s->col_num isn't updated while scanning tokens
     int err_col_num = s->token.col_num;
     if (s->token.ptr && s->token.ptr >= s->token.line_start)
         err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
@@ -23422,10 +23338,7 @@ static __exception int ident_realloc(JSContext *ctx, char **pbuf, size_t *psize,
 /* convert a TOK_IDENT to a keyword when needed */
 static void update_token_ident(JSParseState *s)
 {
-    /* `using` is contextually reserved, not a true keyword. Leave it as
-       TOK_IDENT so it can be used as a regular identifier in expressions.
-       Using declarations are detected explicitly at statement and
-       for-loop head parsing via token_is_pseudo_keyword. */
+    // not a keyword, see is_using()
     if (s->token.u.ident.atom == JS_ATOM_using)
         return;
     if (s->token.u.ident.atom <= JS_ATOM_LAST_KEYWORD ||
@@ -25282,9 +25195,8 @@ static __exception int js_parse_template(JSParseState *s, int call, int *argc)
         if (js_parse_expr(s))
             return -1;
         if (!call) {
-            /* ToString right away, before the next substitution is evaluated
-               (ECMA-262 13.2.8.6). OP_to_propkey keeps a symbol, which
-               OP_add then rejects, as ToString does. */
+            // ToString now, before the next substitution (ECMA-262 13.2.8.6);
+            // OP_add throws on symbols, like ToString
             emit_op(s, OP_to_propkey);
             emit_op(s, OP_add);
         }
@@ -26689,7 +26601,7 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     default:
     invalid_lvalue:
         if (tok == TOK_FOR) {
-            return js_parse_error(s, "invalid for in/of left hand-side");
+            return js_parse_error(s, "invalid for-in/of left-hand side");
         } else if (tok == TOK_INC || tok == TOK_DEC) {
             return js_parse_error(s, "invalid increment/decrement operand");
         } else if (tok == '[' || tok == '{') {
@@ -27357,7 +27269,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
                 if (next_token(s))
                     return -1;
                 if (s->token.val == ',' || s->token.val == ']')
-                    return js_parse_error(s, "missing binding pattern...");
+                    return js_parse_error(s, "missing binding pattern");
                 has_spread = true;
             }
             if (s->token.val == ',') {
@@ -27566,7 +27478,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             JSValue str;
             int ret, backtrace_flags;
             if (!s->ctx->compile_regexp)
-                return js_parse_error(s, "RegExp are not supported");
+                return js_parse_error(s, "RegExp is not supported");
             /* the previous token is '/' or '/=', so no need to free */
             if (js_parse_regexp(s))
                 return -1;
@@ -27965,7 +27877,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             arg_count = 0;
             while (s->token.val != ')') {
                 if (arg_count >= 65535) {
-                    return js_parse_error(s, "Too many arguments in function call (only %d allowed)",
+                    return js_parse_error(s, "too many arguments in function call (only %d allowed)",
                                           65535 - 1);
                 }
                 if (s->token.val == TOK_ELLIPSIS)
@@ -29083,9 +28995,9 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
     }
     if (name == JS_ATOM_NULL) {
         if (is_cont)
-            return js_parse_error(s, "continue must be inside loop");
+            return js_parse_error(s, "continue must be inside a loop");
         else
-            return js_parse_error(s, "break must be inside loop or switch");
+            return js_parse_error(s, "break must be inside a loop or switch");
     } else {
         return js_parse_error(s, "break/continue label not found");
     }
@@ -29313,18 +29225,13 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                         bool is_await = (parse_flags & PF_AWAIT_USING) != 0;
 
                         if (!fd->scopes[fd->scope_level].has_using) {
-                            /* First 'using' in this scope: set up labels
-                               for the catch handler and end of disposal */
+                            // first using declaration in this scope
                             fd->scopes[fd->scope_level].has_using = 1;
                             fd->scopes[fd->scope_level].using_label_catch =
                                 new_label(s);
                             fd->scopes[fd->scope_level].using_label_end =
                                 new_label(s);
 
-                            /* Emit OP_catch: push catch_offset on the value
-                               stack. If an exception occurs, control jumps
-                               to catch_label with the exception value on the
-                               stack instead of catch_offset. */
                             emit_goto(s, OP_catch,
                                 fd->scopes[fd->scope_level].using_label_catch);
                         }
@@ -29339,10 +29246,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     if (tok == TOK_USING) {
                         emit_op(s, OP_using_check);
                         emit_u8(s, (parse_flags & PF_AWAIT_USING) != 0);
-                        /* Stack: value, method. Store the method first.
-                           Emit OP_put_loc directly (bypasses atom lookup)
-                           so multiple using decls with the shared hidden
-                           atom name don't collide. */
+                        // stack: value method. By index, all the hidden
+                        // variables have the same name
                         emit_op(s, OP_put_loc);
                         emit_u16(s, using_method_idx);
                     }
@@ -29442,10 +29347,8 @@ static int is_let(JSParseState *s, int decl_mask)
     return res;
 }
 
-/* Return 1 if the current token is `using` introducing a UsingDeclaration,
-   0 if it is a plain identifier usage, or -1 on error.
-   If `is_for_of` is true, `using of` is specifically treated as identifier
-   per the for-of lookahead restriction. */
+// 1 if `using` starts a using declaration, 0 if it's an identifier,
+// -1 on error. `using of` is an identifier in a for-of head.
 static int is_using(JSParseState *s, bool is_for_of)
 {
     int res = false;
@@ -30360,9 +30263,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                         js_parse_error(s, "invalid switch statement");
                         goto fail;
                     }
-                    /* `using` / `await using` declarations are not allowed
-                       directly within a CaseClause or DefaultClause
-                       (early error per spec). */
+                    // early error
                     if (token_is_pseudo_keyword(s, JS_ATOM_using)) {
                         int u = is_using(s, false);
                         if (u < 0)
@@ -30818,7 +30719,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
     // of the list; the memory goes with the last one. Until then leave
     // nothing dangling behind.
     memset(m, 0, sizeof(*m));
-    if (--JS_REF_COUNT(m) == 0)
+    if (JS_REF_COUNT_DEC(m) == 0)
         js_free(ctx, m);
 }
 
@@ -30830,8 +30731,7 @@ static int add_req_module_entry(JSContext *ctx, JSModuleDef *m,
     JSReqModuleEntry *rme;
     int i, eq;
 
-    /* no need to add the module request if an equivalent one (same
-       specifier and same import attributes) is already present */
+    // skip if already requested with the same attributes
     for(i = 0; i < m->req_module_entries_count; i++) {
         rme = &m->req_module_entries[i];
         if (rme->module_name == module_name) {
@@ -31093,9 +30993,8 @@ static char *js_default_module_normalize_name(JSContext *ctx,
     return filename;
 }
 
-/* Two sets of import attributes are equal if they have the same
-   key/value pairs; absent attributes are equivalent to an empty set
-   (ModuleRequestsEqual). Returns 1, 0 or -1 in case of exception. */
+// 1 if the attributes have the same keys and values, 0 if not,
+// -1 on exception. Undefined is the empty set.
 static int js_module_attributes_equal(JSContext *ctx, JSValueConst attr1,
                                       JSValueConst attr2)
 {
@@ -31135,8 +31034,7 @@ static int js_module_attributes_equal(JSContext *ctx, JSValueConst attr1,
             goto done;
         }
         if (JS_IsUndefined(v2)) {
-            /* attribute values are strings, undefined means the key is
-               not present */
+            // undefined means absent
             JS_FreeValue(ctx, v1);
             goto done;
         }
@@ -31257,9 +31155,8 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
     } else {
         m = rt->u.module_loader_func(ctx, cname, rt->module_loader_opaque);
     }
-    /* remember the attributes the module was requested with so that
-       js_find_loaded_module() can tell apart e.g. a text module and a
-       JS module with the same name */
+    // a text module and a JS module can have the same name, see
+    // js_find_loaded_module()
     if (m && JS_IsObject(attributes) && JS_IsUndefined(m->attributes))
         m->attributes = js_dup(attributes);
     js_free(ctx, cname);
@@ -31447,8 +31344,7 @@ static JSVarRef *js_get_local_export_var_ref1(JSContext *ctx, JSModuleDef *m,
     }
     if (var_ref)
         return var_ref;
-    /* the slot is a re-exported import whose source is not linked yet: follow
-       the import alias, guarding against re-export cycles like js_resolve_export1 */
+    // re-exported import that isn't linked yet; follow the import alias
     for(i = 0; i < m->import_entries_count; i++) {
         JSImportEntry *mi = &m->import_entries[i];
         JSModuleDef *m1, *res_m;
@@ -31470,9 +31366,8 @@ static JSVarRef *js_get_local_export_var_ref1(JSContext *ctx, JSModuleDef *m,
     return NULL;
 }
 
-/* var_ref of a local export. For a re-exported import the slot is NULL until
-   the source is linked, so follow the import alias; returns NULL if
-   unresolvable (e.g. a re-export cycle with no concrete binding). */
+// follows the import alias if the export isn't linked yet; NULL if
+// unresolvable, e.g. a re-export cycle
 static JSVarRef *js_get_local_export_var_ref(JSContext *ctx, JSModuleDef *m,
                                              JSExportEntry *me)
 {
@@ -31680,8 +31575,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
         }
         if (res != JS_RESOLVE_RES_FOUND) {
             if (res != JS_RESOLVE_RES_AMBIGUOUS) {
-                /* for a re-export the binding is missing from the target
-                   module, not from m; report the target and the looked-up name */
+                // the binding is missing from the target module
                 JSExportEntry *me = find_export_entry(ctx, m, en->export_name);
                 if (me && me->export_type == JS_EXPORT_TYPE_INDIRECT &&
                     me->local_name != JS_ATOM__star_) {
@@ -31700,8 +31594,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                 en->u.module = res_m->req_module_entries[res_me->u.req_module_idx].module;
             } else {
                 en->export_type = EXPORTED_NAME_NORMAL;
-                /* follow the import alias when the slot is NULL (cyclic
-                   re-export of an imported binding) */
+                // NULL slot means cyclic re-export of an import
                 en->u.var_ref = js_get_local_export_var_ref(ctx, res_m, res_me);
             }
         }
@@ -31727,7 +31620,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                                   JS_PROP_VARREF);
                 if (!pr)
                     goto fail;
-                JS_REF_COUNT(var_ref)++;
+                JS_REF_COUNT_INC(var_ref);
                 pr->u.var_ref = var_ref;
             }
             break;
@@ -31896,7 +31789,7 @@ static int js_create_module_bytecode_function(JSContext *ctx, JSModuleDef *m)
 
     p = JS_VALUE_GET_OBJ(func_obj);
     p->u.func.function_bytecode = b;
-    JS_REF_COUNT(b)++;
+    JS_REF_COUNT_INC(b);
     p->u.func.home_object = NULL;
     p->u.func.var_refs = NULL;
     if (b->closure_var_count) {
@@ -32043,9 +31936,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             m1 = m->req_module_entries[me->u.req_module_idx].module;
             ret = js_resolve_export(ctx, &res_m, &res_me, m1, me->local_name);
             if (ret != JS_RESOLVE_RES_FOUND) {
-                /* the binding is missing from the re-exported module m1, not
-                   from the re-exporting module m; report m1 and the name being
-                   looked up there, matching the direct-import diagnostic */
+                // the binding is missing from m1, report that one
                 js_resolve_export_throw_error(ctx, ret, m1, me->local_name);
                 goto fail;
             }
@@ -32120,8 +32011,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                     module_trace(ctx, "namespace from\n");
 
                 } else {
-                    /* follow the import alias when the slot is NULL (cyclic
-                       re-export of an imported binding) */
+                    // NULL slot means cyclic re-export of an import
                     var_ref = js_get_local_export_var_ref(ctx, res_m, res_me);
                     if (!var_ref) {
                         char buf2[ATOM_GET_STR_BUF_SIZE];
@@ -32132,7 +32022,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                             JS_AtomGetStr(ctx, buf3, sizeof(buf3), res_m->module_name));
                         goto fail;
                     }
-                    JS_REF_COUNT(var_ref)++;
+                    JS_REF_COUNT_INC(var_ref);
                     var_refs[mi->var_idx] = var_ref;
 
                     module_trace(ctx, "local export (var_ref=%p)\n", (void *)var_ref);
@@ -32147,7 +32037,7 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             JSExportEntry *me = &m->export_entries[i];
             if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
                 var_ref = var_refs[me->u.local.var_idx];
-                JS_REF_COUNT(var_ref)++;
+                JS_REF_COUNT_INC(var_ref);
                 me->u.local.var_ref = var_ref;
             }
         }
@@ -33483,7 +33373,7 @@ static __exception int js_parse_import(JSParseState *s)
                     if (import_name == JS_ATOM_NULL)
                         return -1;
                 } else {
-                    return js_parse_error(s, "identifier or string expected expected");
+                    return js_parse_error(s, "identifier or string expected");
                 }
                 local_name = JS_ATOM_NULL;
                 if (next_token(s))
@@ -43168,7 +43058,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
     JSObject *p;
 
     if (JS_VALUE_GET_TAG(array_arg) != JS_TAG_OBJECT) {
-        JS_ThrowTypeError(ctx, "not a object");
+        JS_ThrowTypeError(ctx, "not an object");
         return NULL;
     }
     if (js_get_length32(ctx, &len, array_arg))
@@ -43638,6 +43528,7 @@ static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_va
 {
     if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
         return JS_ThrowTypeErrorNotAnObject(ctx);
+    JS_FreeValue(ctx, ctx->error_stack_trace_limit);
     ctx->error_stack_trace_limit = js_dup(value);
     return JS_UNDEFINED;
 }
@@ -44136,7 +44027,7 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
             if (js_get_length64(ctx, &len, e))
                 goto exception;
             if (n + len > MAX_SAFE_INTEGER) {
-                JS_ThrowTypeError(ctx, "Array loo long");
+                JS_ThrowTypeError(ctx, "Array too long");
                 goto exception;
             }
             for (k = 0; k < len; k++, n++) {
@@ -44151,7 +44042,7 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
             }
         } else {
             if (n >= MAX_SAFE_INTEGER) {
-                JS_ThrowTypeError(ctx, "Array loo long");
+                JS_ThrowTypeError(ctx, "Array too long");
                 goto exception;
             }
             if (JS_DefinePropertyValueInt64Const(ctx, arr, n, e,
@@ -44913,7 +44804,7 @@ static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
         goto exception;
     newLen = len + argc;
     if (newLen > MAX_SAFE_INTEGER) {
-        JS_ThrowTypeError(ctx, "Array loo long");
+        JS_ThrowTypeError(ctx, "Array too long");
         goto exception;
     }
     from = len;
@@ -45084,7 +44975,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                 goto exception;
         }
         if (len + item_count - del_count > MAX_SAFE_INTEGER) {
-            JS_ThrowTypeError(ctx, "Array loo long");
+            JS_ThrowTypeError(ctx, "Array too long");
             goto exception;
         }
         count = del_count;
@@ -45810,7 +45701,7 @@ static JSValue js_iterator_constructor_getset(JSContext *ctx,
         if (check_iterator(ctx, this_val) < 0)
             return JS_EXCEPTION;
         if (js_same_value(ctx, this_val, ctx->class_proto[JS_CLASS_ITERATOR]))
-            return JS_ThrowTypeError(ctx, "Cannot assign to read only property");
+            return JS_ThrowTypeError(ctx, "Cannot assign to read-only property");
         ret = JS_GetOwnProperty(ctx, NULL, this_val, JS_ATOM_constructor);
         if (ret < 0)
             return JS_EXCEPTION;
@@ -45979,14 +45870,11 @@ static JSValue js_iterator_concat_return(JSContext *ctx, JSValueConst this_val,
     }
     res = 0;
     if (!JS_IsUndefined(it->iter)) {
-        /* IteratorClose: leaves the iterator alone when it has no .return
-           method and rejects a result that is not an object */
         it->running = true;
         res = JS_IteratorClose(ctx, it->iter, /*is_exception_pending*/false);
         it->running = false;
     }
-    /* the iterator is closed either way, the remaining iterables are never
-       opened */
+    // the remaining iterables are never opened
     while (it->index < it->count) {
         pval = &it->values[it->index++];
         JS_FreeValue(ctx, *pval);
@@ -46180,7 +46068,7 @@ static JSValue js_create_iterator_helper(JSContext *ctx, JSValueConst this_val,
                     JS_FreeCString(ctx, str);
                 }
                 if (!ok) {
-                    JS_ThrowTypeError(ctx, "bad undersized option");
+                    JS_ThrowTypeError(ctx, "undersized option must be 'allow-partial' or 'only-full'");
                     goto fail;
                 }
             }
@@ -46220,8 +46108,7 @@ static JSValue js_create_iterator_helper(JSContext *ctx, JSValueConst this_val,
         break;
     }
 
-    /* GetIteratorDirect: an exception here propagates as is, the iterator
-       object is only closed for a bad argument */
+    // exceptions from GetIteratorDirect don't close the iterator
     method = JS_GetProperty(ctx, this_val, JS_ATOM_next);
     if (JS_IsException(method))
         return JS_EXCEPTION;
@@ -46405,8 +46292,7 @@ static JSValue js_iterator_proto_func(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, method);
     return r;
 fail:
-    /* an abrupt completion from the callback closes the iterator
-       (IfAbruptCloseIterator) */
+    // IfAbruptCloseIterator
     JS_IteratorClose(ctx, this_val, true);
 step_fail:
     /* GetIteratorDirect and IteratorStepValue leave the iterator alone */
@@ -46539,8 +46425,7 @@ static JSValue js_iterator_proto_reduce(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, method);
     return acc;
 exception:
-    /* an abrupt completion from the reducer closes the iterator
-       (IfAbruptCloseIterator) */
+    // IfAbruptCloseIterator
     JS_IteratorClose(ctx, this_val, true);
 step_exception:
     /* GetIteratorDirect and IteratorStepValue leave the iterator alone */
@@ -46727,7 +46612,7 @@ static JSValue js_iterator_proto_set_toStringTag(JSContext *ctx, JSValueConst th
     if (check_iterator(ctx, this_val) < 0)
         return JS_EXCEPTION;
     if (js_same_value(ctx, this_val, ctx->class_proto[JS_CLASS_ITERATOR]))
-        return JS_ThrowTypeError(ctx, "Cannot assign to read only property");
+        return JS_ThrowTypeError(ctx, "Cannot assign to read-only property");
     res = JS_GetOwnProperty(ctx, NULL, this_val, JS_ATOM_Symbol_toStringTag);
     if (res < 0)
         return JS_EXCEPTION;
@@ -46783,8 +46668,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
     *pdone = false;
     finished = false;
 
-    /* Iterator.concat() also hands out Iterator Helper objects, sharing this
-       prototype but keeping their own state */
+    // Iterator.concat() objects are Iterator Helpers too
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(this_val)->class_id == JS_CLASS_ITERATOR_CONCAT) {
         if (magic == GEN_MAGIC_RETURN)
@@ -46820,8 +46704,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
                     goto step_fail;
                 if (*pdone) {
                     JS_FreeValue(ctx, item);
-                    /* the underlying iterator is done: yield what's left in
-                       the buffer, if anything, then stop */
+                    // flush the buffer, then stop
                     finished = true;
                     ret = JS_UNDEFINED;
                     if (it->buf_count < 1)
@@ -46971,8 +46854,7 @@ static JSValue js_iterator_helper_next(JSContext *ctx, JSValueConst this_val,
             method = JS_GetProperty(ctx, it->inner, JS_ATOM_next);
             if (JS_IsException(method)) {
             inner_fail:
-                /* the inner iterator is only marked done, the outer one is
-                   closed by the |fail| label */
+                // the outer iterator is closed at |fail|
                 JS_FreeValue(ctx, it->inner);
                 it->inner = JS_UNDEFINED;
                 goto fail;
@@ -47057,15 +46939,12 @@ done:
     }
     return ret;
 step_fail:
-    /* an abrupt completion from stepping the iterator object, or from the body
-       of the closure, does not close it: IteratorStepValue only marks the
-       iterator record done */
+    // IteratorStepValue doesn't close the iterator
     finished = true;
     ret = JS_EXCEPTION;
     goto done;
 fail:
-    /* an abrupt completion from the callback closes the iterator object
-       (IfAbruptCloseIterator), preserving the pending exception */
+    // IfAbruptCloseIterator
     finished = true;
     JS_IteratorClose(ctx, it->obj, true);
     ret = JS_EXCEPTION;
@@ -49954,8 +49833,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
         if (re_flags & LRE_FLAG_UNICODE_SETS)
             return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
 
-    /* The v flag implies full Unicode, like u, so the pattern must be
-       UTF-8 (not CESU-8) for both. */
+    // the v flag implies u; the pattern must be UTF-8, not CESU-8
     str = JS_ToCStringLen2(ctx, &len, pattern,
                            !(re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)));
     if (!str)
@@ -50463,11 +50341,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     }
     str = JS_VALUE_GET_STRING(str_val);
     capture_count = lre_get_capture_count(re_bytecode);
-    /* The register-based executor writes capture positions AND temporary
-       registers into the capture buffer; it must be sized by alloc_count
-       (= capture_count*2 + register_count), not capture_count*2. Sizing it
-       by capture_count*2 silently overflows the heap on any regexp that
-       uses registers (i.e. most non-trivial patterns). */
+    // capture[] also holds the registers
     alloc_count = lre_get_alloc_count(re_bytecode);
     if (alloc_count > 0) {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
@@ -50581,9 +50455,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                 }
                 if (group_name != JS_ATOM_NULL &&
                     !JS_IsUndefined(indices_groups)) {
-                    /* For duplicate named groups, only the alternative that
-                       actually matched (non-undefined) wins; a later
-                       undefined alternative must not clobber it. */
+                    // keep the alternative of a duplicate group that matched
                     if (!JS_IsUndefined(val) ||
                         !JS_HasProperty(ctx, indices_groups, group_name)) {
                         if (JS_DefinePropertyValue(ctx, indices_groups,
@@ -50683,8 +50555,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
     if ((re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) == 0) {
         last_index = 0;
     }
-    /* size by alloc_count: the register executor uses capture[] beyond
-       the capture positions for its registers (see js_regexp_exec). */
+    // capture[] also holds the registers
     alloc_count = lre_get_alloc_count(re_bytecode);
     if (alloc_count > 0) {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
@@ -52422,7 +52293,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
         return string_buffer_concat_value_free(jsc->b, val);
     case JS_TAG_SHORT_BIG_INT:
     case JS_TAG_BIG_INT:
-        JS_ThrowTypeError(ctx, "BigInt are forbidden in JSON.stringify");
+        JS_ThrowTypeError(ctx, "BigInt values are forbidden in JSON.stringify");
         goto exception;
     default:
         JS_FreeValue(ctx, val);
@@ -53006,8 +52877,7 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
         if (res) {
             if (!(desc_flags & JS_PROP_CONFIGURABLE))
                 goto inconsistent;
-            /* must go through IsExtensible(): the target can be a proxy
-               itself, whose isExtensible trap is observable */
+            // the target can be a proxy
             res = JS_IsExtensible(ctx, s->target);
             if (res < 0)
                 return -1;
@@ -53210,8 +53080,7 @@ static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc
         if (target_desc_ret) {
             if (!(target_desc.flags & JS_PROP_CONFIGURABLE))
                 goto fail;
-            /* must go through IsExtensible(): the target can be a proxy
-               itself, whose isExtensible trap is observable */
+            // the target can be a proxy
             res = JS_IsExtensible(ctx, s->target);
             if (res < 0)
                 return -1;
@@ -53322,8 +53191,7 @@ static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
     res = JS_GetOwnPropertyInternal(ctx, &desc, p, prop);
     if (res < 0)
         return -1;
-    /* must go through IsExtensible(): the target can be a proxy itself, in
-       which case its isExtensible trap is observable and may throw */
+    // the target can be a proxy
     extensible_target = JS_IsExtensible(ctx, s->target);
     if (extensible_target < 0) {
         if (res)
@@ -53561,7 +53429,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
         /* check that all property in 'tab' were checked */
         for(i = 0; i < len; i++) {
             if (!tab[i].is_enumerable) {
-                JS_ThrowTypeError(ctx, "proxy: property not present in target were returned by non extensible proxy");
+                JS_ThrowTypeError(ctx, "proxy: property not present in target was returned by non-extensible proxy");
                 goto fail;
             }
         }
@@ -54619,9 +54487,8 @@ static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
         /* if the object is deleted we are sure that no iterator is
            using it */
         if (s->is_weak) {
-            /* first pass to remove the weak references, so that freeing
-               a value (e.g. a symbol that is also a key of this map)
-               cannot reset and free records we have yet to visit */
+            // remove the weak references first; freeing a value can free
+            // records that haven't been visited yet
             list_for_each(el, &s->records) {
                 mr = list_entry(el, JSMapRecord, link);
                 if (!mr->empty)
@@ -55813,7 +55680,7 @@ static JSValue js_disposable_stack_constructor(JSContext *ctx,
     JSValue obj;
 
     if (JS_IsUndefined(new_target))
-        return JS_ThrowTypeError(ctx, "Constructor requires 'new'");
+        return JS_ThrowTypeError(ctx, "constructor requires 'new'");
     obj = js_create_from_ctor(ctx, new_target, class_id);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
@@ -56667,8 +56534,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
     JS_MarkValue(rt, s->promise_result, mark_func);
 }
 
-/* Create a new promise object with resolving functions. Returns the promise
-   and sets resolving_funcs[0] (resolve) and resolving_funcs[1] (reject). */
+// resolving_funcs[0] is resolve, resolving_funcs[1] is reject
 static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
                                JSValue *resolving_funcs)
 {
@@ -56814,8 +56680,7 @@ JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
     if (!JS_GetOpaque2(ctx, promise, JS_CLASS_PROMISE))
         return JS_EXCEPTION;
 
-    /* Match the embedding API: create an intrinsic promise and do not consult
-       Promise.prototype.then or Symbol.species. */
+    // doesn't look up Promise.prototype.then or Symbol.species
     have_promise_hook = (rt->promise_hook != NULL);
     if (have_promise_hook) {
         link = (JSValueLink){rt->parent_promise, promise};
@@ -58964,8 +58829,7 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
     /* convert the string as a byte array */
     for (i = 0; i < sp->len && i < (int)countof(buf) - 1; i++) {
         c = string_get(sp, i);
-        /* match V8 behaviour: treat Unicode space characters as regular spaces
-           in legacy dates, but not U+2028 and U+2029 (line terminators). */
+        // like V8: Unicode spaces are spaces, line terminators are not
         if (c != 0x2028 && c != 0x2029 && lre_is_space(c))
             c = ' ';
         else if (c > 255)
@@ -60207,8 +60071,7 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
         return;
     if (abuf->realloc_func) {
         abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data, 0);
-        /* The backing data has been released. Do not release it again when
-           the detached ArrayBuffer object is later finalized. */
+        // don't free it again in the finalizer
         abuf->realloc_func = NULL;
         abuf->opaque = NULL;
     }
@@ -60361,7 +60224,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         if (array_buffer_is_resizable(abuf)) { // carry over maxByteLength
             max_len = abuf->max_byte_length;
             if (new_len > max_len)
-                return JS_ThrowTypeError(ctx, "invalid array buffer length");
+                return JS_ThrowRangeError(ctx, "invalid array buffer length");
             pmax_len = &max_len;
         }
     }
@@ -61486,9 +61349,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
                     res = 0;
             goto done;
         }
-        /* lastIndexOf scans downward, so when the buffer merely shrank
-           during argument coercion the scan continues in the still
-           valid range; the vanished indices simply cannot match */
+        // lastIndexOf scans downward; a shrunk buffer only means fewer matches
         if (special != special_lastIndexOf || typed_array_is_oob(p))
             goto done;
     }
@@ -61943,10 +61804,8 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
             dst = p1->u.array.u.uint8_ptr;
             nbytes = count << shift;
             if (dst > src && dst < src + nbytes) {
-                /* per spec (step 14.g) the copy is performed byte by byte
-                   in increasing order, observable when the species
-                   constructor returns a view over the same buffer that
-                   overlaps the source ahead of it */
+                // byte by byte in increasing order (step 14.g), observable
+                // when the buffers overlap
                 for (n = 0; n < nbytes; n++)
                     dst[n] = src[n];
             } else {
@@ -61996,10 +61855,8 @@ static JSValue js_typed_array_subarray(JSContext *ctx, JSValueConst this_val,
     count = max_int(final - start, 0);
     ta = p->u.typed_array;
     shift = typed_array_size_log2(p->class_id);
-    /* per spec, read the [[ByteOffset]] slot directly: it keeps its value
-       even when the buffer was detached or resized by the argument
-       coercions above; validation is left to the constructor called by
-       TypedArraySpeciesCreate */
+    // [[ByteOffset]] survives detach and resize; TypedArraySpeciesCreate
+    // validates it
     offset = ta->offset + (start << shift);
     ta_buffer = js_typed_array_get_buffer(ctx, this_val);
     if (JS_IsException(ta_buffer))
@@ -62906,12 +62763,12 @@ static JSValue js_dataview_getValue(JSContext *ctx,
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     // order matters: this check should come before the next one
     if ((pos + size) > ta->length)
-        return JS_ThrowRangeError(ctx, "out of bound");
+        return JS_ThrowRangeError(ctx, "out of bounds");
     // test262 expects a TypeError for this and V8, in its infinite wisdom,
     // throws a "detached array buffer" exception, but IMO that doesn't make
     // sense because the buffer is not in fact detached, it's still there
     if ((int64_t)ta->offset + ta->length > abuf->byte_length)
-        return JS_ThrowTypeError(ctx, "out of bound");
+        return JS_ThrowTypeError(ctx, "out of bounds");
     ptr = abuf->data + ta->offset + pos;
 
     switch(class_id) {
@@ -63051,12 +62908,12 @@ static JSValue js_dataview_setValue(JSContext *ctx,
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     // order matters: this check should come before the next one
     if ((pos + size) > ta->length)
-        return JS_ThrowRangeError(ctx, "out of bound");
+        return JS_ThrowRangeError(ctx, "out of bounds");
     // test262 expects a TypeError for this and V8, in its infinite wisdom,
     // throws a "detached array buffer" exception, but IMO that doesn't make
     // sense because the buffer is not in fact detached, it's still there
     if ((int64_t)ta->offset + ta->length > abuf->byte_length)
-        return JS_ThrowTypeError(ctx, "out of bound");
+        return JS_ThrowTypeError(ctx, "out of bounds");
     ptr = abuf->data + ta->offset + pos;
 
     switch(class_id) {
@@ -63226,7 +63083,7 @@ static JSObject *js_atomics_get_buf(JSContext *ctx,
     }
     /* if the array buffer is detached, p->u.array.count = 0 */
     if (idx >= p->u.array.count) {
-        JS_ThrowRangeError(ctx, "out-of-bound access");
+        JS_ThrowRangeError(ctx, "out-of-bounds access");
         return NULL;
     }
     if (pabuf)
@@ -63278,7 +63135,7 @@ static JSValue js_atomics_op(JSContext *ctx,
 
     /* check if an evil .valueOf has resized or detached the array */
     if (idx >= p->u.array.count)
-        return JS_ThrowRangeError(ctx, "out-of-bound access");
+        return JS_ThrowRangeError(ctx, "out-of-bounds access");
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
 
@@ -63407,7 +63264,7 @@ static JSValue js_atomics_store(JSContext *ctx,
         /* check if an evil .valueOf has resized or detached the array */
         if (idx >= p->u.array.count) {
             JS_FreeValue(ctx, ret);
-            return JS_ThrowRangeError(ctx, "out-of-bound access");
+            return JS_ThrowRangeError(ctx, "out-of-bounds access");
         }
         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
         atomic_store((_Atomic uint64_t *)ptr, v64);
@@ -63424,7 +63281,7 @@ static JSValue js_atomics_store(JSContext *ctx,
         /* check if an evil .valueOf has resized or detached the array */
         if (idx >= p->u.array.count) {
             JS_FreeValue(ctx, ret);
-            return JS_ThrowRangeError(ctx, "out-of-bound access");
+            return JS_ThrowRangeError(ctx, "out-of-bounds access");
         }
         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
         switch(size_log2) {
@@ -63532,7 +63389,7 @@ static JSValue js_atomics_wait(JSContext *ctx,
 
     /* check if an evil .valueOf has resized or detached the array */
     if (idx >= p->u.array.count)
-        return JS_ThrowRangeError(ctx, "out-of-bound access");
+        return JS_ThrowRangeError(ctx, "out-of-bounds access");
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
 
@@ -63600,7 +63457,7 @@ static JSValue js_atomics_notify(JSContext *ctx,
 
     /* check if an evil .valueOf has resized or detached the array */
     if (idx >= p->u.array.count)
-        return JS_ThrowRangeError(ctx, "out-of-bound access");
+        return JS_ThrowRangeError(ctx, "out-of-bounds access");
 
     n = 0;
     if (abuf->shared && count > 0) {
@@ -64289,8 +64146,7 @@ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd) {
         return JS_EXCEPTION;
     }
 
-    /* The new object takes ownership of the values in |csd|; clear them so
-       the caller doesn't free them a second time. */
+    // csd1 takes ownership
     memcpy(csd1, csd, sizeof(*csd));
     csd->filename = JS_UNDEFINED;
     csd->func = JS_UNDEFINED;
