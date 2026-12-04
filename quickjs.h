@@ -463,6 +463,9 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 /* allow top-level await in normal script. JS_Eval() returns a
    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
+/* leave a compiled module unresolved; call JS_ResolveModule() before
+   JS_EvalFunction() */
+#define JS_EVAL_FLAG_UNRESOLVED_MODULE (1 << 8)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
@@ -1326,6 +1329,10 @@ JS_EXTERN int JS_FinishDynamicImport(JSContext *ctx, JSValue token,
 JS_EXTERN JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
+/* return the static module requests of a compiled module as an array of strings */
+JS_EXTERN JSValue JS_GetModuleRequests(JSContext *ctx, JSModuleDef *m);
+/* return the compiled module named `name`, or NULL */
+JS_EXTERN JSModuleDef *JS_FindLoadedModule(JSContext *ctx, const char *name);
 
 /* associate a JSValue to a C module */
 JS_EXTERN int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue val);
