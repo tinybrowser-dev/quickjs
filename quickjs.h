@@ -1234,6 +1234,11 @@ JS_EXTERN void JS_SetCanCompileStringsHandler(JSRuntime *rt, JSCanCompileStrings
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSContext *ctx, void *opaque);
 JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
+/* local time zone offset at |time_ms|, in seconds east of UTC; NULL keeps the
+   operating system's local time zone
+   (<https://tc39.es/ecma262/#sec-local-time-zone-adjustment>) */
+typedef int JSTimeZoneOffsetHandler(void *opaque, int64_t time_ms);
+JS_EXTERN void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffsetHandler *cb, void *opaque);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
 /* set the [IsHTMLDDA] internal slot */
