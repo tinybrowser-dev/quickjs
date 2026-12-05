@@ -31094,6 +31094,19 @@ static JSModuleDef *js_find_loaded_module_by_name(JSContext *ctx, JSAtom name)
     return NULL;
 }
 
+JSModuleDef *JS_FindLoadedModule(JSContext *ctx, const char *name)
+{
+    JSAtom atom;
+    JSModuleDef *m;
+
+    atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL)
+        return NULL;
+    m = js_find_loaded_module(ctx, atom, JS_UNDEFINED);
+    JS_FreeAtom(ctx, atom);
+    return m;
+}
+
 /* return NULL in case of exception (e.g. module could not be loaded) */
 /* `base_cname` and `cname1` may be pure ASCII or UTF-8 encoded */
 static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
@@ -32166,6 +32179,28 @@ int JS_GetStackFrameLocation(JSContext *ctx, int n_stack_levels,
     return 1;
 }
 
+JSValue JS_GetModuleRequests(JSContext *ctx, JSModuleDef *m)
+{
+    JSValue arr, str;
+    int i;
+
+    arr = JS_NewArray(ctx);
+    if (JS_IsException(arr))
+        return arr;
+    for (i = 0; i < m->req_module_entries_count; i++) {
+        str = JS_AtomToString(ctx, m->req_module_entries[i].module_name);
+        if (JS_IsException(str))
+            goto fail;
+        if (JS_DefinePropertyValueUint32(ctx, arr, i, str,
+                                         JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+            goto fail;
+    }
+    return arr;
+ fail:
+    JS_FreeValue(ctx, arr);
+    return JS_EXCEPTION;
+}
+
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m){
     return JS_DupAtom(ctx, m->module_name);
 }
@@ -32400,10 +32435,12 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     JSValue args[5];
 
     basename = js_dynamic_import_basename(ctx);
-    if (basename == JS_ATOM_NULL)
-        basename_val = JS_NULL;
-    else
+    if (basename == JS_ATOM_NULL) {
+        /* https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule */
+        basename_val = JS_NewString(ctx, "");
+    } else {
         basename_val = JS_AtomToValue(ctx, basename);
+    }
     JS_FreeAtom(ctx, basename);
     if (JS_IsException(basename_val))
         return basename_val;
@@ -38805,8 +38842,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
-        if (js_resolve_module(ctx, m) < 0)
-            goto fail1;
+        if (!(flags & JS_EVAL_FLAG_UNRESOLVED_MODULE)) {
+            if (js_resolve_module(ctx, m) < 0)
+                goto fail1;
+        }
         fun_obj = JS_NewModuleValue(ctx, m);
     }
     if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {
