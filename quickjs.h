@@ -1327,6 +1327,8 @@ JS_EXTERN JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
 /* return the static module requests of a compiled module as an array of strings */
 JS_EXTERN JSValue JS_GetModuleRequests(JSContext *ctx, JSModuleDef *m);
+/* return the import attributes of static module request `index`, or undefined */
+JS_EXTERN JSValue JS_GetModuleRequestAttributes(JSContext *ctx, JSModuleDef *m, int index);
 /* return the compiled module named `name`, or NULL */
 JS_EXTERN JSModuleDef *JS_FindLoadedModule(JSContext *ctx, const char *name);
 

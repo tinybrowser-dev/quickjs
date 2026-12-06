@@ -32201,6 +32201,13 @@ JSValue JS_GetModuleRequests(JSContext *ctx, JSModuleDef *m)
     return JS_EXCEPTION;
 }
 
+JSValue JS_GetModuleRequestAttributes(JSContext *ctx, JSModuleDef *m, int index)
+{
+    if (index < 0 || index >= m->req_module_entries_count)
+        return JS_UNDEFINED;
+    return js_dup(m->req_module_entries[index].attributes);
+}
+
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m){
     return JS_DupAtom(ctx, m->module_name);
 }
