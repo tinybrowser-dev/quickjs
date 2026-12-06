@@ -1238,6 +1238,10 @@ JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, voi
    (<https://tc39.es/ecma262/#sec-local-time-zone-adjustment>) */
 typedef int JSTimeZoneOffsetHandler(void *opaque, int64_t time_ms);
 JS_EXTERN void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffsetHandler *cb, void *opaque);
+/* current time value in milliseconds since 1970; NULL reads the system clock
+   (<https://tc39.es/ecma262/#sec-date.now>) */
+typedef int64_t JSDateNowFunc(void *opaque);
+JS_EXTERN void JS_SetDateNowFunc(JSRuntime *rt, JSDateNowFunc *func, void *opaque);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
 /* set the [IsHTMLDDA] internal slot */
