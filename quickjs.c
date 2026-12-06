@@ -385,6 +385,9 @@ struct JSRuntime {
     JSTimeZoneOffsetHandler *time_zone_offset_handler;
     void *time_zone_offset_opaque;
 
+    JSDateNowFunc *date_now_func;
+    void *date_now_opaque;
+
     JSRandomBytesFunc *random_bytes; // NULL: ask the operating system
     void *random_opaque;
 
@@ -2536,6 +2539,12 @@ void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffsetHandler *cb, voi
 {
     rt->time_zone_offset_handler = cb;
     rt->time_zone_offset_opaque = opaque;
+}
+
+void JS_SetDateNowFunc(JSRuntime *rt, JSDateNowFunc *func, void *opaque)
+{
+    rt->date_now_func = func;
+    rt->date_now_opaque = opaque;
 }
 
 void JS_SetCanCompileStringsHandler(JSRuntime *rt, JSCanCompileStringsHandler *cb, void *opaque)
@@ -58338,7 +58347,9 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
 }
 
 /* OS dependent: return the UTC time in ms since 1970. */
-static int64_t date_now(void) {
+static int64_t date_now(JSRuntime *rt) {
+    if (rt->date_now_func)
+        return rt->date_now_func(rt->date_now_opaque);
     return js__gettimeofday_us() / 1000;
 }
 
@@ -58356,7 +58367,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
     }
     n = argc;
     if (n == 0) {
-        val = date_now();
+        val = date_now(ctx->rt);
     } else if (n == 1) {
         JSValue v, dv;
         if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
@@ -58903,7 +58914,7 @@ static JSValue js_Date_now(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv)
 {
     // now()
-    return js_int64(date_now());
+    return js_int64(date_now(ctx->rt));
 }
 
 static JSValue js_date_Symbol_toPrimitive(JSContext *ctx, JSValueConst this_val,
