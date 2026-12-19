@@ -72,7 +72,7 @@
 // atomic_store etc. are completely busted in recent versions of tcc;
 // somehow the compiler forgets to load |ptr| into %rdi when calling
 // the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
+#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP) && !defined(QJS_FREERTOS)
 #include "quickjs-c-atomics.h"
 #define CONFIG_ATOMICS
 #endif
@@ -391,6 +391,11 @@ struct JSRuntime {
     JSRandomBytesFunc *random_bytes; // NULL: ask the operating system
     void *random_opaque;
 
+    JSClockFunc *realtime_clock;            // NULL: ask the operating system
+    JSClockFunc *monotonic_clock;           // NULL: ask the operating system
+    JSTimezoneOffsetFunc *timezone_offset;  // NULL: ask the operating system
+    void *clock_opaque;
+
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
     // for smuggling the parent promise from js_promise_then
@@ -399,6 +404,9 @@ struct JSRuntime {
 
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
+
+    JSDynamicCodeHooks dynamic_code_hooks;
+    void *dynamic_code_hooks_opaque;
 
     /* if non-NULL, consulted before compiling a string from JS (`eval`,
        `Function`); the host may refuse */
@@ -604,7 +612,7 @@ struct JSContext {
     JSValue global_obj; /* global object */
     JSValue global_var_obj; /* contains the global let/const definitions */
 
-    double time_origin;
+    int64_t monotonic_origin; // for performance.now()
 
     uint64_t random_state;
 
@@ -877,7 +885,8 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    uint8_t read_only_bytecode : 1; // byte_code_buf points into caller's buffer
+    /* XXX: 4 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -1233,6 +1242,30 @@ typedef struct JSCallSiteData {
     int col_num;
 } JSCallSiteData;
 
+typedef struct JSPromiseData {
+    JSPromiseStateEnum promise_state;
+    /* 0=fulfill, 1=reject, list of JSPromiseReactionData.link */
+    struct list_head promise_reactions[2];
+    bool is_handled;
+    JSValue promise_result;
+} JSPromiseData;
+
+typedef struct JSPromiseFunctionDataResolved {
+    int ref_count;
+    bool already_resolved;
+} JSPromiseFunctionDataResolved;
+
+typedef struct JSPromiseFunctionData {
+    JSValue promise;
+    JSPromiseFunctionDataResolved *presolved;
+} JSPromiseFunctionData;
+
+typedef struct JSPromiseReactionData {
+    struct list_head link; /* not used in promise_reaction_job */
+    JSValue resolving_funcs[2];
+    JSValue handler;
+} JSPromiseReactionData;
+
 enum {
     __JS_ATOM_NULL = JS_ATOM_NULL,
 #define DEF(name, str) JS_ATOM_ ## name,
@@ -1242,6 +1275,16 @@ enum {
 };
 #define JS_ATOM_LAST_KEYWORD JS_ATOM_using
 #define JS_ATOM_LAST_STRICT_KEYWORD JS_ATOM_yield
+
+// JSCFunctionListEntry names in this file point into this array,
+// &builtin[JS_ATOM_x] stands for the built-in atom JS_ATOM_x.
+// Its contents are never read.
+static const char builtin[JS_ATOM_END];
+
+static inline bool is_builtin_name(const char *name)
+{
+    return (uintptr_t)name - (uintptr_t)builtin < JS_ATOM_END;
+}
 
 static const char js_atom_init[] =
 #define DEF(name, str) str "\0"
@@ -2386,6 +2429,12 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
 
     rt->random_bytes = random_bytes;
     rt->random_opaque = random_opaque;
+    if (options) {
+        rt->realtime_clock = options->realtime_clock;
+        rt->monotonic_clock = options->monotonic_clock;
+        rt->timezone_offset = options->timezone_offset;
+        rt->clock_opaque = options->clock_opaque;
+    }
     if (js_random_bytes(rt, random, sizeof(random)))
         goto fail;
     // the constants make for good multipliers when the bytes are not random
@@ -2451,6 +2500,90 @@ int JS_AddRuntimeFinalizer(JSRuntime *rt, JSRuntimeFinalizer *finalizer,
     return 0;
 }
 
+#ifdef QJS_FREERTOS
+// pvPortMalloc has no realloc or usable size function so record the size
+// in front of the allocation. If the application has enabled
+// configUSE_MALLOC_FAILED_HOOK, its hook runs when JS runs out of memory.
+typedef union JSPortHeader {
+    size_t size;
+    max_align_t align;
+} JSPortHeader;
+
+static void *js_def_malloc(void *opaque, size_t size)
+{
+    JSPortHeader *h;
+
+    if (!size)
+        return NULL;
+    if (size > SIZE_MAX - sizeof(*h))
+        return NULL;
+    h = pvPortMalloc(sizeof(*h) + size);
+    if (!h)
+        return NULL;
+    h->size = size;
+    return &h[1];
+}
+
+static void *js_def_calloc(void *opaque, size_t count, size_t size)
+{
+    size_t len;
+    void *ptr;
+
+    if (!count || !size)
+        return NULL;
+    if (count > SIZE_MAX/size)
+        return NULL;
+    len = count * size;
+    ptr = js_def_malloc(opaque, len);
+    if (ptr)
+        memset(ptr, 0, len);
+    return ptr;
+}
+
+static void js_def_free(void *opaque, void *ptr)
+{
+    JSPortHeader *h = ptr;
+
+    if (h)
+        vPortFree(&h[-1]);
+}
+
+static size_t js_def_malloc_usable_size(const void *ptr)
+{
+    const JSPortHeader *h = ptr;
+    return h ? h[-1].size : 0;
+}
+
+static void *js_def_realloc(void *opaque, void *ptr, size_t size)
+{
+    size_t old_size;
+    void *new_ptr;
+
+    if (!ptr)
+        return js_def_malloc(opaque, size);
+    if (size == 0) {
+        js_def_free(opaque, ptr);
+        return NULL;
+    }
+    old_size = js_def_malloc_usable_size(ptr);
+    if (size == old_size)
+        return ptr;
+    new_ptr = js_def_malloc(opaque, size);
+    if (!new_ptr)
+        return size < old_size ? ptr : NULL; // keep the block when shrinking
+    memcpy(new_ptr, ptr, size < old_size ? size : old_size);
+    js_def_free(opaque, ptr);
+    return new_ptr;
+}
+
+static const JSMallocFunctions def_malloc_funcs = {
+    js_def_calloc,
+    js_def_malloc,
+    js_def_free,
+    js_def_realloc,
+    js_def_malloc_usable_size
+};
+#else
 static void *js_def_calloc(void *opaque, size_t count, size_t size)
 {
     return calloc(count, size);
@@ -2478,6 +2611,7 @@ static const JSMallocFunctions def_malloc_funcs = {
     js_def_realloc,
     js__malloc_usable_size
 };
+#endif // QJS_FREERTOS
 
 JSRuntime *JS_NewRuntime(void)
 {
@@ -6743,16 +6877,14 @@ static int js_method_set_properties(JSContext *ctx, JSValue func_obj,
     return 0;
 }
 
-/* Note: at least 'length' arguments will be readable in 'argv' */
-/* `name` may be NULL, pure ASCII or UTF-8 encoded */
-JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
-                         const char *name,
-                         int length, JSCFunctionEnum cproto, int magic,
-                         JSValueConst proto_val, int n_fields)
+// Note: at least |length| arguments will be readable in |argv|
+static JSValue JS_NewCFunction4(JSContext *ctx, JSCFunction *func,
+                                JSAtom name, int length,
+                                JSCFunctionEnum cproto, int magic,
+                                JSValueConst proto_val, int n_fields)
 {
-    JSValue func_obj;
+    JSValue func_obj, name_str;
     JSObject *p;
-    JSAtom name_atom;
 
     if (n_fields > 0) {
         func_obj = JS_NewObjectProtoClassAlloc(ctx, proto_val, JS_CLASS_C_FUNCTION, n_fields);
@@ -6771,15 +6903,36 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
                          cproto == JS_CFUNC_constructor_magic ||
                          cproto == JS_CFUNC_constructor_or_func ||
                          cproto == JS_CFUNC_constructor_or_func_magic);
+    name_str = js_get_function_name(ctx, name);
+    if (JS_IsException(name_str)) {
+        JS_FreeValue(ctx, func_obj);
+        return JS_EXCEPTION;
+    }
+    JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_length, js_int32(length),
+                           JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValue(ctx, func_obj, JS_ATOM_name, name_str,
+                           JS_PROP_CONFIGURABLE);
+    return func_obj;
+}
+
+/* Note: at least 'length' arguments will be readable in 'argv' */
+/* `name` may be NULL, pure ASCII or UTF-8 encoded */
+JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
+                         const char *name,
+                         int length, JSCFunctionEnum cproto, int magic,
+                         JSValueConst proto_val, int n_fields)
+{
+    JSValue func_obj;
+    JSAtom name_atom;
+
     name_atom = JS_ATOM_empty_string;
     if (name && *name) {
         name_atom = JS_NewAtom(ctx, name);
-        if (name_atom == JS_ATOM_NULL) {
-            JS_FreeValue(ctx, func_obj);
+        if (name_atom == JS_ATOM_NULL)
             return JS_EXCEPTION;
-        }
     }
-    js_function_set_properties(ctx, func_obj, name_atom, length);
+    func_obj = JS_NewCFunction4(ctx, func, name_atom, length, cproto, magic,
+                                proto_val, n_fields);
     JS_FreeAtom(ctx, name_atom);
     return func_obj;
 }
@@ -7797,7 +7950,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     if (b->closure_var) {
         js_func_size += b->closure_var_count * sizeof(*b->closure_var);
     }
-    if (b->byte_code_buf) {
+    if (!b->read_only_bytecode && b->byte_code_buf) {
         hp->js_func_code_size += b->byte_code_len;
     }
     memory_used_count++;
@@ -8432,13 +8585,60 @@ static bool can_store_error_stack(JSValueConst obj)
 #define JS_BACKTRACE_FLAG_SINGLE_LEVEL     (1 << 1)
 #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
 
+static bool js_is_async_function_frame(JSStackFrame *sf)
+{
+    JSObject *p;
+
+    p = JS_VALUE_GET_OBJ(sf->cur_func);
+    if (!js_class_has_bytecode(p->class_id))
+        return false;
+    if (!sf->cur_gc_obj)
+        return false;
+    return JS_GC_OBJ_TYPE_ASYNC_FUNCTION == JS_GC_TYPE(sf->cur_gc_obj);
+}
+
+// find the async function that's awaiting a promise from the
+// async funtion in |sf|, or NULL if there is more than one awaiter
+static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
+{
+    JSPromiseFunctionData *fd;
+    JSPromiseReactionData *rd;
+    JSAsyncFunctionData *s;
+    struct list_head *head;
+    JSPromiseData *pd;
+    JSObject *p;
+
+    if (!js_is_async_function_frame(sf))
+        return NULL;
+    s = container_of(sf->cur_gc_obj, JSAsyncFunctionData, header);
+    fd = JS_GetOpaque(s->resolving_funcs[0], JS_CLASS_PROMISE_RESOLVE_FUNCTION);
+    if (!fd)
+        return NULL;
+    pd = JS_GetOpaque(fd->promise, JS_CLASS_PROMISE);
+    if (!pd || pd->promise_state != JS_PROMISE_PENDING)
+        return NULL;
+    head = &pd->promise_reactions[0];
+    if (list_empty(head) || head->next->next != head) // exactly one awaiter
+        return NULL;
+    rd = list_entry(head->next, JSPromiseReactionData, link);
+    if (JS_VALUE_GET_TAG(rd->handler) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(rd->handler);
+    if (p->class_id != JS_CLASS_ASYNC_FUNCTION_RESOLVE)
+        return NULL;
+    s = p->u.async_function_data;
+    if (!s->is_active)
+        return NULL;
+    return &s->func_state.frame;
+}
+
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
 {
-    JSStackFrame *sf, *sf_start;
+    JSStackFrame *sf, *sf_start, *sf_next, *sf_async;
     JSValue stack, prepare, saved_exception, error_obj;
     DynBuf dbuf;
     const char *func_name_str;
@@ -8446,6 +8646,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     JSObject *p;
     JSFunctionBytecode *b;
     bool backtrace_barrier, has_prepare, has_filter_func;
+    bool is_async, in_async;
     JSRuntime *rt;
     JSCallSiteData csd[64];
     uint32_t i;
@@ -8483,8 +8684,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     i = 0;
 
     if (!JS_IsNull(ctx->error_ctor)) {
-        prepare = js_dup(ctx->error_prepare_stack);
-        has_prepare = JS_IsFunction(ctx, prepare);
+        has_prepare = JS_IsFunction(ctx, ctx->error_prepare_stack);
+        if (has_prepare)
+            prepare = js_dup(ctx->error_prepare_stack);
     }
 
     if (has_prepare) {
@@ -8522,7 +8724,24 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         }
     }
 
-    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf->prev_frame) {
+    // find async functions that are awaiting the outermost async function's
+    // promise; don't run JS code here, it can change the promise graph
+    sf_async = NULL;
+    in_async = false;
+    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf_next) {
+        is_async = in_async;
+        if (in_async) {
+            sf_next = js_async_caller_frame(sf);
+        } else {
+            if (js_is_async_function_frame(sf))
+                sf_async = sf;
+            sf_next = sf->prev_frame;
+            if (!sf_next && sf_async) {
+                sf_next = js_async_caller_frame(sf_async);
+                in_async = true;
+            }
+        }
+
         if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) {
             backtrace_flags &= ~JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL;
             continue;
@@ -8546,7 +8765,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 str1 = "<anonymous>";
             else
                 str1 = func_name_str;
-            dbuf_printf(&dbuf, "    at %s", str1);
+            dbuf_putstr(&dbuf, is_async ? "    at async " : "    at ");
+            dbuf_putstr(&dbuf, str1);
             JS_FreeCString(ctx, func_name_str);
 
             if (b && sf->cur_pc) {
@@ -22240,15 +22460,19 @@ static void js_async_generator_resume_next(JSContext *ctx,
             }
             break;
         case JS_ASYNC_GENERATOR_STATE_COMPLETED:
-            if (next->completion_type == GEN_MAGIC_NEXT) {
-                js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
-            } else if (next->completion_type == GEN_MAGIC_RETURN) {
+            if (next->completion_type == GEN_MAGIC_RETURN) {
+                // the rest of the queue is served once the value has
+                // been awaited, see js_async_generator_resolve_function()
                 s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
                 js_async_generator_completed_return(ctx, s, next->result);
+                goto done;
+            }
+            if (next->completion_type == GEN_MAGIC_NEXT) {
+                js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
             } else {
                 js_async_generator_reject(ctx, s, next->result);
             }
-            goto done;
+            break;
         case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD:
         case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR:
             value = js_dup(next->result);
@@ -22282,12 +22506,15 @@ static void js_async_generator_resume_next(JSContext *ctx,
                 switch(func_ret_code) {
                 case FUNC_RET_YIELD:
                 case FUNC_RET_YIELD_STAR:
+                    // resolving can call a "then" getter that calls next(),
+                    // throw() or return(); stay in the executing state so
+                    // that call gets queued
+                    js_async_generator_resolve(ctx, s, value, false);
+                    JS_FreeValue(ctx, value);
                     if (func_ret_code == FUNC_RET_YIELD_STAR)
                         s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR;
                     else
                         s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD;
-                    js_async_generator_resolve(ctx, s, value, false);
-                    JS_FreeValue(ctx, value);
                     break;
                 case FUNC_RET_AWAIT:
                     ret = js_async_generator_await(ctx, s, value);
@@ -22339,6 +22566,8 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
         } else {
             js_async_generator_resolve(ctx, s, arg, true);
         }
+        // serve the requests that were queued behind the return()
+        js_async_generator_resume_next(ctx, s);
     } else if (s->state == JS_ASYNC_GENERATOR_STATE_EXECUTING) {
         /* restart function execution after await() */
         s->func_state.throw_flag = is_reject;
@@ -38900,15 +39129,54 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx)
+// returns a string, JS_UNDEFINED if |obj| has no code, or JS_EXCEPTION
+static JSValue js_get_code_for_eval(JSContext *ctx, JSValueConst obj)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue code;
+
+    if (!JS_IsObject(obj) || !rt->dynamic_code_hooks.get_code_for_eval)
+        return JS_UNDEFINED;
+    code = rt->dynamic_code_hooks.get_code_for_eval(ctx, obj,
+                                                    rt->dynamic_code_hooks_opaque);
+    if (JS_IsException(code) || JS_IsString(code) || JS_IsUndefined(code))
+        return code;
+    JS_FreeValue(ctx, code);
+    return JS_ThrowTypeError(ctx, "get_code_for_eval returned a non-string");
+}
+
+static void JS_PRINTF_FORMAT_ATTR(2, 3)
+js_throw_eval_error(JSContext *ctx, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    JS_ThrowError(ctx, JS_EVAL_ERROR, fmt, ap);
+    va_end(ap);
+}
+
+static int js_ensure_can_compile(JSContext *ctx, const JSCompileInfo *info)
+{
+    JSRuntime *rt = ctx->rt;
+
+    if (!rt->dynamic_code_hooks.ensure_can_compile)
+        return 0;
+    if (!rt->dynamic_code_hooks.ensure_can_compile(ctx, info,
+                                                   rt->dynamic_code_hooks_opaque))
+        return 0;
+    // the hook should have thrown, throw an EvalError like browsers do
+    if (!JS_HasException(ctx))
+        js_throw_eval_error(ctx, "code generation from strings disallowed");
+    return -1;
+}
+
+static JSValue js_eval_string(JSContext *ctx, JSValueConst this_obj,
+                              JSValueConst val, int flags, int scope_idx)
 {
     JSValue ret;
     const char *str;
     size_t len;
 
-    if (!JS_IsString(val))
-        return js_dup(val);
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
@@ -38925,7 +39193,38 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
     ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
+}
 
+// PerformEval from the spec
+static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                             JSValueConst val, int flags, int scope_idx)
+{
+    JSCompileInfo info;
+    JSValue code, ret;
+
+    code = JS_UNDEFINED;
+    if (!JS_IsString(val)) {
+        code = js_get_code_for_eval(ctx, val);
+        if (JS_IsException(code))
+            return JS_EXCEPTION;
+        if (JS_IsUndefined(code))
+            return js_dup(val);
+    }
+    info = (JSCompileInfo){
+        .type = JS_COMPILE_INDIRECT_EVAL,
+        .code_string = JS_IsUndefined(code) ? val : code,
+        .body_string = JS_IsUndefined(code) ? val : code,
+        .body_arg = val,
+    };
+    if ((flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_DIRECT)
+        info.type = JS_COMPILE_DIRECT_EVAL;
+    if (js_ensure_can_compile(ctx, &info)) {
+        JS_FreeValue(ctx, code);
+        return JS_EXCEPTION;
+    }
+    ret = js_eval_string(ctx, this_obj, info.code_string, flags, scope_idx);
+    JS_FreeValue(ctx, code);
+    return ret;
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -39130,7 +39429,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 29
+#define BC_VERSION 30
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -39977,6 +40276,7 @@ typedef struct BCReaderState {
     bool allow_sab;
     bool allow_bytecode;
     bool allow_reference;
+    bool is_rom_data;
     /* object references */
     JSObject **objects;
     int objects_count;
@@ -40225,9 +40525,17 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     JSAtom atom;
     uint32_t idx;
 
-    bc_buf = (uint8_t*)b + byte_code_offset;
-    if (bc_get_buf(s, bc_buf, bc_len))
-        return -1;
+    if (b->read_only_bytecode) {
+        // use the input buffer directly, atoms are not relocated
+        if (unlikely(s->buf_end - s->ptr < bc_len))
+            return bc_read_error_end(s);
+        bc_buf = (uint8_t *)s->ptr;
+        s->ptr += bc_len;
+    } else {
+        bc_buf = (uint8_t*)b + byte_code_offset;
+        if (bc_get_buf(s, bc_buf, bc_len))
+            return -1;
+    }
     b->byte_code_buf = bc_buf;
 
     pos = 0;
@@ -40246,7 +40554,11 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
                 b->byte_code_len = pos;
                 return -1;
             }
-            put_u32(bc_buf + pos + 1, atom);
+            // JS_ReadObjectAtoms checked that atoms map onto themselves
+            if (b->read_only_bytecode)
+                assert(atom == idx);
+            else
+                put_u32(bc_buf + pos + 1, atom);
             break;
         default:
             break;
@@ -40361,6 +40673,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc.arguments_allowed = bc_get_flags(v16, &idx, 1);
     bc.backtrace_barrier = bc_get_flags(v16, &idx, 1);
     has_debug_info = bc_get_flags(v16, &idx, 1);
+    bc.read_only_bytecode = s->is_rom_data;
     if (bc_get_u8(s, &v8))
         goto fail;
     bc.is_strict_mode = (v8 > 0);
@@ -40393,7 +40706,8 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     closure_var_offset = function_size;
     function_size += bc.closure_var_count * sizeof(*bc.closure_var);
     byte_code_offset = function_size;
-    function_size += bc.byte_code_len;
+    if (!bc.read_only_bytecode)
+        function_size += bc.byte_code_len;
 
     b = js_mallocz(ctx, function_size);
     if (!b)
@@ -41198,6 +41512,8 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
         if (atom == JS_ATOM_NULL)
             return s->error_state = -1;
         s->idx_to_atom[i] = atom;
+        if (atom != i + s->first_atom)
+            s->is_rom_data = false; // atoms must be relocated
     }
     bc_read_trace(s, "}\n");
     return 0;
@@ -41232,6 +41548,7 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
     s->allow_sab = ((flags & JS_READ_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_READ_OBJ_REFERENCE) != 0);
+    s->is_rom_data = s->allow_bytecode && (flags & JS_READ_OBJ_ROM_DATA);
     if (s->allow_bytecode)
         s->first_atom = JS_ATOM_END;
     else
@@ -41287,7 +41604,9 @@ static JSAtom find_atom(JSContext *ctx, const char *name)
     JSAtom atom;
     int len;
 
-    if (*name == '[') {
+    if (is_builtin_name(name)) {
+        atom = name - builtin;
+    } else if (*name == '[') {
         name++;
         len = strlen(name) - 1;
         /* We assume 8 bit non null strings, which is the case for these
@@ -41313,8 +41632,9 @@ static JSValue JS_InstantiateFunctionListItem2(JSContext *ctx, JSObject *p,
 
     switch(e->def_type) {
     case JS_DEF_CFUNC:
-        val = JS_NewCFunction2(ctx, e->u.func.cfunc.generic,
-                               e->name, e->u.func.length, e->u.func.cproto, e->magic);
+        val = JS_NewCFunction4(ctx, e->u.func.cfunc.generic, atom,
+                               e->u.func.length, e->u.func.cproto, e->magic,
+                               ctx->function_proto, 0);
         break;
     case JS_DEF_PROP_STRING:
         val = JS_NewAtomString(ctx, e->u.str);
@@ -41383,21 +41703,24 @@ static int JS_InstantiateFunctionListItem(JSContext *ctx, JSValueConst obj,
     case JS_DEF_CGETSET_MAGIC:
         {
             JSValue getter, setter;
-            char buf[64];
 
             getter = JS_UNDEFINED;
             if (e->u.getset.get.generic) {
-                snprintf(buf, sizeof(buf), "get %s", e->name);
-                getter = JS_NewCFunction2(ctx, e->u.getset.get.generic,
-                                          buf, 0, e->def_type == JS_DEF_CGETSET_MAGIC ? JS_CFUNC_getter_magic : JS_CFUNC_getter,
-                                          e->magic);
+                getter = JS_NewCFunction4(ctx, e->u.getset.get.generic,
+                                          JS_ATOM_empty_string, 0, e->def_type == JS_DEF_CGETSET_MAGIC ? JS_CFUNC_getter_magic : JS_CFUNC_getter,
+                                          e->magic, ctx->function_proto, 0);
+                if (!JS_IsException(getter))
+                    js_method_set_properties(ctx, getter, atom,
+                                             JS_PROP_HAS_GET, JS_UNDEFINED);
             }
             setter = JS_UNDEFINED;
             if (e->u.getset.set.generic) {
-                snprintf(buf, sizeof(buf), "set %s", e->name);
-                setter = JS_NewCFunction2(ctx, e->u.getset.set.generic,
-                                          buf, 1, e->def_type == JS_DEF_CGETSET_MAGIC ? JS_CFUNC_setter_magic : JS_CFUNC_setter,
-                                          e->magic);
+                setter = JS_NewCFunction4(ctx, e->u.getset.set.generic,
+                                          JS_ATOM_empty_string, 1, e->def_type == JS_DEF_CGETSET_MAGIC ? JS_CFUNC_setter_magic : JS_CFUNC_setter,
+                                          e->magic, ctx->function_proto, 0);
+                if (!JS_IsException(setter))
+                    js_method_set_properties(ctx, setter, atom,
+                                             JS_PROP_HAS_SET, JS_UNDEFINED);
             }
             JS_DefinePropertyGetSet(ctx, obj, atom, getter, setter, prop_flags);
             return 0;
@@ -42947,43 +43270,43 @@ exception:
 }
 
 static const JSCFunctionListEntry js_object_funcs[] = {
-    JS_CFUNC_DEF("create", 2, js_object_create ),
-    JS_CFUNC_MAGIC_DEF("getPrototypeOf", 1, js_object_getPrototypeOf, 0 ),
-    JS_CFUNC_DEF("setPrototypeOf", 2, js_object_setPrototypeOf ),
-    JS_CFUNC_MAGIC_DEF("defineProperty", 3, js_object_defineProperty, 0 ),
-    JS_CFUNC_DEF("defineProperties", 2, js_object_defineProperties ),
-    JS_CFUNC_DEF("getOwnPropertyNames", 1, js_object_getOwnPropertyNames ),
-    JS_CFUNC_DEF("getOwnPropertySymbols", 1, js_object_getOwnPropertySymbols ),
-    JS_CFUNC_DEF("groupBy", 2, js_object_groupBy ),
-    JS_CFUNC_MAGIC_DEF("keys", 1, js_object_keys, JS_ITERATOR_KIND_KEY ),
-    JS_CFUNC_MAGIC_DEF("values", 1, js_object_keys, JS_ITERATOR_KIND_VALUE ),
-    JS_CFUNC_MAGIC_DEF("entries", 1, js_object_keys, JS_ITERATOR_KIND_KEY_AND_VALUE ),
-    JS_CFUNC_MAGIC_DEF("isExtensible", 1, js_object_isExtensible, 0 ),
-    JS_CFUNC_MAGIC_DEF("preventExtensions", 1, js_object_preventExtensions, 0 ),
-    JS_CFUNC_MAGIC_DEF("getOwnPropertyDescriptor", 2, js_object_getOwnPropertyDescriptor, 0 ),
-    JS_CFUNC_DEF("getOwnPropertyDescriptors", 1, js_object_getOwnPropertyDescriptors ),
-    JS_CFUNC_DEF("is", 2, js_object_is ),
-    JS_CFUNC_DEF("assign", 2, js_object_assign ),
-    JS_CFUNC_MAGIC_DEF("seal", 1, js_object_seal, 0 ),
-    JS_CFUNC_MAGIC_DEF("freeze", 1, js_object_seal, 1 ),
-    JS_CFUNC_MAGIC_DEF("isSealed", 1, js_object_isSealed, 0 ),
-    JS_CFUNC_MAGIC_DEF("isFrozen", 1, js_object_isSealed, 1 ),
-    JS_CFUNC_DEF("fromEntries", 1, js_object_fromEntries ),
-    JS_CFUNC_DEF("hasOwn", 2, js_object_hasOwn ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_create], 2, js_object_create ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getPrototypeOf], 1, js_object_getPrototypeOf, 0 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_setPrototypeOf], 2, js_object_setPrototypeOf ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_defineProperty], 3, js_object_defineProperty, 0 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_defineProperties], 2, js_object_defineProperties ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_getOwnPropertyNames], 1, js_object_getOwnPropertyNames ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_getOwnPropertySymbols], 1, js_object_getOwnPropertySymbols ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_groupBy], 2, js_object_groupBy ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_keys], 1, js_object_keys, JS_ITERATOR_KIND_KEY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_values], 1, js_object_keys, JS_ITERATOR_KIND_VALUE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_entries], 1, js_object_keys, JS_ITERATOR_KIND_KEY_AND_VALUE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isExtensible], 1, js_object_isExtensible, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_preventExtensions], 1, js_object_preventExtensions, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getOwnPropertyDescriptor], 2, js_object_getOwnPropertyDescriptor, 0 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_getOwnPropertyDescriptors], 1, js_object_getOwnPropertyDescriptors ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_is], 2, js_object_is ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_assign], 2, js_object_assign ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_seal], 1, js_object_seal, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_freeze], 1, js_object_seal, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isSealed], 1, js_object_isSealed, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isFrozen], 1, js_object_isSealed, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fromEntries], 1, js_object_fromEntries ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_hasOwn], 2, js_object_hasOwn ),
 };
 
 static const JSCFunctionListEntry js_object_proto_funcs[] = {
-    JS_CFUNC_DEF("toString", 0, js_object_toString ),
-    JS_CFUNC_DEF("toLocaleString", 0, js_object_toLocaleString ),
-    JS_CFUNC_DEF("valueOf", 0, js_object_valueOf ),
-    JS_CFUNC_DEF("hasOwnProperty", 1, js_object_hasOwnProperty ),
-    JS_CFUNC_DEF("isPrototypeOf", 1, js_object_isPrototypeOf ),
-    JS_CFUNC_DEF("propertyIsEnumerable", 1, js_object_propertyIsEnumerable ),
-    JS_CGETSET_DEF("__proto__", js_object_get___proto__, js_object_set___proto__ ),
-    JS_CFUNC_MAGIC_DEF("__defineGetter__", 2, js_object___defineGetter__, 0 ),
-    JS_CFUNC_MAGIC_DEF("__defineSetter__", 2, js_object___defineGetter__, 1 ),
-    JS_CFUNC_MAGIC_DEF("__lookupGetter__", 1, js_object___lookupGetter__, 0 ),
-    JS_CFUNC_MAGIC_DEF("__lookupSetter__", 1, js_object___lookupGetter__, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_object_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toLocaleString], 0, js_object_toLocaleString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_object_valueOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_hasOwnProperty], 1, js_object_hasOwnProperty ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isPrototypeOf], 1, js_object_isPrototypeOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_propertyIsEnumerable], 1, js_object_propertyIsEnumerable ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM___proto__], js_object_get___proto__, js_object_set___proto__ ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM___defineGetter__], 2, js_object___defineGetter__, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM___defineSetter__], 2, js_object___defineGetter__, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM___lookupGetter__], 1, js_object___lookupGetter__, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM___lookupSetter__], 1, js_object___lookupGetter__, 1 ),
 };
 
 /* Function class */
@@ -42994,14 +43317,37 @@ static JSValue js_function_proto(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+// CreateDynamicFunction from the spec
 /* XXX: add a specific eval mode so that Function("}), ({") is rejected */
 static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
                                        int argc, JSValueConst *argv, int magic)
 {
     JSFunctionKindEnum func_kind = magic;
-    int i, n, ret;
-    JSValue s, proto, obj = JS_UNDEFINED;
+    int i, n, ret, count;
+    JSValue s, code, proto, obj = JS_UNDEFINED;
+    JSValue *strs;
+    JSValueConst body_arg;
     StringBuffer b_s, *b = &b_s;
+    JSCompileInfo info;
+    JSString *p;
+
+    // the last element is the body, the others are the parameters
+    n = max_int(argc, 1);
+    strs = js_malloc(ctx, n * sizeof(*strs));
+    if (!strs)
+        return JS_EXCEPTION;
+    for(count = 0; count < argc; count++) {
+        code = js_get_code_for_eval(ctx, argv[count]);
+        if (JS_IsUndefined(code))
+            code = JS_ToString(ctx, argv[count]);
+        if (JS_IsException(code))
+            goto fail2;
+        strs[count] = code;
+    }
+    if (argc == 0)
+        strs[count++] = JS_AtomToString(ctx, JS_ATOM_empty_string);
+    n = count - 1; // number of parameters
+    body_arg = argc > 0 ? argv[n] : vc(strs)[n];
 
     string_buffer_init(ctx, b, 0);
     string_buffer_putc8(b, '(');
@@ -43016,26 +43362,51 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     }
     string_buffer_puts8(b, " anonymous(");
 
-    n = argc - 1;
     for(i = 0; i < n; i++) {
         if (i != 0) {
             string_buffer_putc8(b, ',');
         }
-        if (string_buffer_concat_value(b, argv[i]))
+        if (string_buffer_concat_value(b, strs[i]))
             goto fail;
     }
     string_buffer_puts8(b, "\n) {\n");
-    if (n >= 0) {
-        if (string_buffer_concat_value(b, argv[n]))
-            goto fail;
-    }
+    if (string_buffer_concat_value(b, strs[n]))
+        goto fail;
     string_buffer_puts8(b, "\n})");
     s = string_buffer_end(b);
     if (JS_IsException(s))
-        goto fail1;
+        goto fail2;
 
-    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
+    if (ctx->rt->dynamic_code_hooks.ensure_can_compile) {
+        // the hook sees the source text without the parentheses
+        p = JS_VALUE_GET_STRING(s);
+        code = js_sub_string(ctx, p, 1, p->len - 1);
+        if (JS_IsException(code)) {
+            JS_FreeValue(ctx, s);
+            goto fail2;
+        }
+        info = (JSCompileInfo){
+            .type = JS_COMPILE_FUNCTION,
+            .code_string = code,
+            .body_string = strs[n],
+            .body_arg = body_arg,
+            .param_count = n,
+            .param_strings = vc(strs),
+            .param_args = argv,
+        };
+        ret = js_ensure_can_compile(ctx, &info);
+        JS_FreeValue(ctx, code);
+        if (ret) {
+            JS_FreeValue(ctx, s);
+            goto fail2;
+        }
+    }
+
+    obj = js_eval_string(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
     JS_FreeValue(ctx, s);
+    for(i = 0; i < count; i++)
+        JS_FreeValue(ctx, strs[i]);
+    js_free(ctx, strs);
     if (JS_IsException(obj))
         goto fail1;
     if (!JS_IsUndefined(new_target)) {
@@ -43060,6 +43431,11 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
 
  fail:
     string_buffer_free(b);
+ fail2:
+    for(i = 0; i < count; i++)
+        JS_FreeValue(ctx, strs[i]);
+    js_free(ctx, strs);
+    return JS_EXCEPTION;
  fail1:
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
@@ -43341,15 +43717,15 @@ static JSValue js_function_hasInstance(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_function_proto_funcs[] = {
-    JS_CFUNC_DEF("call", 1, js_function_call ),
-    JS_CFUNC_MAGIC_DEF("apply", 2, js_function_apply, 0 ),
-    JS_CFUNC_DEF("bind", 1, js_function_bind ),
-    JS_CFUNC_DEF("toString", 0, js_function_toString ),
-    JS_CFUNC_DEF("[Symbol.hasInstance]", 1, js_function_hasInstance ),
-    JS_CGETSET_DEF("fileName", js_function_proto_fileName, NULL ),
-    JS_CGETSET_MAGIC_DEF("lineNumber", js_function_proto_int32, NULL,
+    JS_CFUNC_DEF(&builtin[JS_ATOM_call], 1, js_function_call ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_apply], 2, js_function_apply, 0 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_bind], 1, js_function_bind ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_function_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_hasInstance], 1, js_function_hasInstance ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_fileName], js_function_proto_fileName, NULL ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_lineNumber], js_function_proto_int32, NULL,
                          offsetof(JSFunctionBytecode, line_num)),
-    JS_CGETSET_MAGIC_DEF("columnNumber", js_function_proto_int32, NULL,
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_columnNumber], js_function_proto_int32, NULL,
                          offsetof(JSFunctionBytecode, col_num)),
 };
 
@@ -43556,10 +43932,10 @@ static JSValue js_error_set_stack(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_error_proto_funcs[] = {
-    JS_CFUNC_DEF("toString", 0, js_error_toString ),
-    JS_PROP_STRING_DEF("name", "Error", JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
-    JS_PROP_STRING_DEF("message", "", JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
-    JS_CGETSET_DEF("stack", js_error_get_stack, js_error_set_stack ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_error_toString ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_name], "Error", JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_message], "", JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_stack], js_error_get_stack, js_error_set_stack ),
 };
 
 static JSValue js_error_isError(JSContext *ctx, JSValueConst this_val,
@@ -43619,10 +43995,10 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
 }
 
 static const JSCFunctionListEntry js_error_funcs[] = {
-    JS_CFUNC_DEF("isError", 1, js_error_isError ),
-    JS_CFUNC_DEF("captureStackTrace", 2, js_error_capture_stack_trace),
-    JS_CGETSET_DEF("stackTraceLimit", js_error_get_stackTraceLimit, js_error_set_stackTraceLimit ),
-    JS_CGETSET_DEF("prepareStackTrace", js_error_get_prepareStackTrace, js_error_set_prepareStackTrace ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isError], 1, js_error_isError ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_captureStackTrace], 2, js_error_capture_stack_trace),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_stackTraceLimit], js_error_get_stackTraceLimit, js_error_set_stackTraceLimit ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_prepareStackTrace], js_error_get_prepareStackTrace, js_error_set_prepareStackTrace ),
 };
 
 /* AggregateError */
@@ -43946,10 +44322,10 @@ static JSValue JS_ArraySpeciesCreate(JSContext *ctx, JSValueConst obj,
 }
 
 static const JSCFunctionListEntry js_array_funcs[] = {
-    JS_CFUNC_DEF("isArray", 1, js_array_isArray ),
-    JS_CFUNC_DEF("from", 1, js_array_from ),
-    JS_CFUNC_DEF("of", 0, js_array_of ),
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isArray], 1, js_array_isArray ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_from], 1, js_array_from ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_of], 0, js_array_of ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static int JS_isConcatSpreadable(JSContext *ctx, JSValueConst obj)
@@ -45735,8 +46111,8 @@ static JSValue js_iterator_wrap_next(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_iterator_wrap_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_iterator_wrap_next, GEN_MAGIC_NEXT ),
-    JS_ITERATOR_NEXT_DEF("return", 0, js_iterator_wrap_next, GEN_MAGIC_RETURN ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_iterator_wrap_next, GEN_MAGIC_NEXT ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_return], 0, js_iterator_wrap_next, GEN_MAGIC_RETURN ),
 };
 
 static int check_iterator(JSContext *ctx, JSValueConst obj);
@@ -47007,102 +47383,102 @@ fail:
 }
 
 static const JSCFunctionListEntry js_iterator_funcs[] = {
-    JS_CFUNC_DEF("concat", 0, js_iterator_concat ),
-    JS_CFUNC_DEF("from", 1, js_iterator_from ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_concat], 0, js_iterator_concat ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_from], 1, js_iterator_from ),
 };
 
 static const JSCFunctionListEntry js_iterator_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("chunks", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_CHUNKS ),
-    JS_CFUNC_MAGIC_DEF("drop", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_DROP ),
-    JS_CFUNC_MAGIC_DEF("filter", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_FILTER ),
-    JS_CFUNC_MAGIC_DEF("flatMap", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_FLAT_MAP ),
-    JS_CFUNC_MAGIC_DEF("map", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_MAP ),
-    JS_CFUNC_MAGIC_DEF("take", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_TAKE ),
-    JS_CFUNC_MAGIC_DEF("windows", 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_WINDOWS ),
-    JS_CFUNC_MAGIC_DEF("every", 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_EVERY ),
-    JS_CFUNC_MAGIC_DEF("find", 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_FIND),
-    JS_CFUNC_MAGIC_DEF("forEach", 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_FOR_EACH ),
-    JS_CFUNC_MAGIC_DEF("some", 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_SOME ),
-    JS_CFUNC_DEF("includes", 1, js_iterator_proto_includes ),
-    JS_CFUNC_DEF("join", 1, js_iterator_proto_join ),
-    JS_CFUNC_DEF("reduce", 1, js_iterator_proto_reduce ),
-    JS_CFUNC_DEF("toArray", 0, js_iterator_proto_toArray ),
-    JS_CFUNC_DEF("[Symbol.dispose]", 0, js_iterator_proto_dispose ),
-    JS_CFUNC_DEF("[Symbol.iterator]", 0, js_iterator_proto_iterator ),
-    JS_CGETSET_DEF("[Symbol.toStringTag]", js_iterator_proto_get_toStringTag, js_iterator_proto_set_toStringTag),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_chunks], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_CHUNKS ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_drop], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_DROP ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_filter], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_FILTER ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_flatMap], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_FLAT_MAP ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_map], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_MAP ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_take], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_TAKE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_windows], 1, js_create_iterator_helper, JS_ITERATOR_HELPER_KIND_WINDOWS ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_every], 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_EVERY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_find], 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_FIND),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_forEach], 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_FOR_EACH ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_some], 1, js_iterator_proto_func, JS_ITERATOR_HELPER_KIND_SOME ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_includes], 1, js_iterator_proto_includes ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_join], 1, js_iterator_proto_join ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_reduce], 1, js_iterator_proto_reduce ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toArray], 0, js_iterator_proto_toArray ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_dispose], 0, js_iterator_proto_dispose ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_iterator], 0, js_iterator_proto_iterator ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_toStringTag], js_iterator_proto_get_toStringTag, js_iterator_proto_set_toStringTag),
 };
 
 static const JSCFunctionListEntry js_iterator_helper_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_iterator_helper_next, GEN_MAGIC_NEXT ),
-    JS_ITERATOR_NEXT_DEF("return", 0, js_iterator_helper_next, GEN_MAGIC_RETURN ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Iterator Helper", JS_PROP_CONFIGURABLE ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_iterator_helper_next, GEN_MAGIC_NEXT ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_return], 0, js_iterator_helper_next, GEN_MAGIC_RETURN ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Iterator Helper", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_array_unscopables_funcs[] = {
-    JS_PROP_BOOL_DEF("at", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("copyWithin", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("entries", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("fill", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("find", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("findIndex", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("findLast", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("findLastIndex", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("flat", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("flatMap", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("includes", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("keys", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("toReversed", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("toSorted", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("toSpliced", 1, JS_PROP_C_W_E),
-    JS_PROP_BOOL_DEF("values", 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_at], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_copyWithin], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_entries], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_fill], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_find], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_findIndex], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_findLast], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_findLastIndex], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_flat], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_flatMap], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_includes], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_keys], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_toReversed], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_toSorted], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_toSpliced], 1, JS_PROP_C_W_E),
+    JS_PROP_BOOL_DEF(&builtin[JS_ATOM_values], 1, JS_PROP_C_W_E),
 };
 
 static const JSCFunctionListEntry js_array_proto_funcs[] = {
-    JS_CFUNC_DEF("at", 1, js_array_at ),
-    JS_CFUNC_DEF("with", 2, js_array_with ),
-    JS_CFUNC_DEF("concat", 1, js_array_concat ),
-    JS_CFUNC_MAGIC_DEF("every", 1, js_array_every, special_every ),
-    JS_CFUNC_MAGIC_DEF("some", 1, js_array_every, special_some ),
-    JS_CFUNC_MAGIC_DEF("forEach", 1, js_array_every, special_forEach ),
-    JS_CFUNC_MAGIC_DEF("map", 1, js_array_every, special_map ),
-    JS_CFUNC_MAGIC_DEF("filter", 1, js_array_every, special_filter ),
-    JS_CFUNC_MAGIC_DEF("reduce", 1, js_array_reduce, special_reduce ),
-    JS_CFUNC_MAGIC_DEF("reduceRight", 1, js_array_reduce, special_reduceRight ),
-    JS_CFUNC_DEF("fill", 1, js_array_fill ),
-    JS_CFUNC_MAGIC_DEF("find", 1, js_array_find, ArrayFind ),
-    JS_CFUNC_MAGIC_DEF("findIndex", 1, js_array_find, ArrayFindIndex ),
-    JS_CFUNC_MAGIC_DEF("findLast", 1, js_array_find, ArrayFindLast ),
-    JS_CFUNC_MAGIC_DEF("findLastIndex", 1, js_array_find, ArrayFindLastIndex ),
-    JS_CFUNC_DEF("indexOf", 1, js_array_indexOf ),
-    JS_CFUNC_DEF("lastIndexOf", 1, js_array_lastIndexOf ),
-    JS_CFUNC_DEF("includes", 1, js_array_includes ),
-    JS_CFUNC_MAGIC_DEF("join", 1, js_array_join, 0 ),
-    JS_CFUNC_DEF("toString", 0, js_array_toString ),
-    JS_CFUNC_MAGIC_DEF("toLocaleString", 0, js_array_join, 1 ),
-    JS_CFUNC_MAGIC_DEF("pop", 0, js_array_pop, 0 ),
-    JS_CFUNC_MAGIC_DEF("push", 1, js_array_push, 0 ),
-    JS_CFUNC_MAGIC_DEF("shift", 0, js_array_pop, 1 ),
-    JS_CFUNC_MAGIC_DEF("unshift", 1, js_array_push, 1 ),
-    JS_CFUNC_DEF("reverse", 0, js_array_reverse ),
-    JS_CFUNC_DEF("toReversed", 0, js_array_toReversed ),
-    JS_CFUNC_DEF("sort", 1, js_array_sort ),
-    JS_CFUNC_DEF("toSorted", 1, js_array_toSorted ),
-    JS_CFUNC_MAGIC_DEF("slice", 2, js_array_slice, 0 ),
-    JS_CFUNC_MAGIC_DEF("splice", 2, js_array_slice, 1 ),
-    JS_CFUNC_DEF("toSpliced", 2, js_array_toSpliced ),
-    JS_CFUNC_DEF("copyWithin", 2, js_array_copyWithin ),
-    JS_CFUNC_MAGIC_DEF("flatMap", 1, js_array_flatten, 1 ),
-    JS_CFUNC_MAGIC_DEF("flat", 0, js_array_flatten, 0 ),
-    JS_CFUNC_MAGIC_DEF("values", 0, js_create_array_iterator, JS_ITERATOR_KIND_VALUE ),
-    JS_ALIAS_DEF("[Symbol.iterator]", "values" ),
-    JS_CFUNC_MAGIC_DEF("keys", 0, js_create_array_iterator, JS_ITERATOR_KIND_KEY ),
-    JS_CFUNC_MAGIC_DEF("entries", 0, js_create_array_iterator, JS_ITERATOR_KIND_KEY_AND_VALUE ),
-    JS_OBJECT_DEF("[Symbol.unscopables]", js_array_unscopables_funcs, countof(js_array_unscopables_funcs), JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_at], 1, js_array_at ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_with], 2, js_array_with ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_concat], 1, js_array_concat ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_every], 1, js_array_every, special_every ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_some], 1, js_array_every, special_some ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_forEach], 1, js_array_every, special_forEach ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_map], 1, js_array_every, special_map ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_filter], 1, js_array_every, special_filter ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_reduce], 1, js_array_reduce, special_reduce ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_reduceRight], 1, js_array_reduce, special_reduceRight ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fill], 1, js_array_fill ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_find], 1, js_array_find, ArrayFind ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_findIndex], 1, js_array_find, ArrayFindIndex ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_findLast], 1, js_array_find, ArrayFindLast ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_findLastIndex], 1, js_array_find, ArrayFindLastIndex ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_indexOf], 1, js_array_indexOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_lastIndexOf], 1, js_array_lastIndexOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_includes], 1, js_array_includes ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_join], 1, js_array_join, 0 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_array_toString ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleString], 0, js_array_join, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_pop], 0, js_array_pop, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_push], 1, js_array_push, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_shift], 0, js_array_pop, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_unshift], 1, js_array_push, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_reverse], 0, js_array_reverse ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toReversed], 0, js_array_toReversed ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_sort], 1, js_array_sort ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toSorted], 1, js_array_toSorted ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_slice], 2, js_array_slice, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_splice], 2, js_array_slice, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toSpliced], 2, js_array_toSpliced ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_copyWithin], 2, js_array_copyWithin ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_flatMap], 1, js_array_flatten, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_flat], 0, js_array_flatten, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_values], 0, js_create_array_iterator, JS_ITERATOR_KIND_VALUE ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_Symbol_iterator], &builtin[JS_ATOM_values] ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_keys], 0, js_create_array_iterator, JS_ITERATOR_KIND_KEY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_entries], 0, js_create_array_iterator, JS_ITERATOR_KIND_KEY_AND_VALUE ),
+    JS_OBJECT_DEF(&builtin[JS_ATOM_Symbol_unscopables], js_array_unscopables_funcs, countof(js_array_unscopables_funcs), JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_array_iterator_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_array_iterator_next, 0 ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Array Iterator", JS_PROP_CONFIGURABLE ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_array_iterator_next, 0 ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Array Iterator", JS_PROP_CONFIGURABLE ),
 };
 
 /* Number */
@@ -47186,22 +47562,22 @@ static JSValue js_number_isSafeInteger(JSContext *ctx, JSValueConst this_val,
 
 static const JSCFunctionListEntry js_number_funcs[] = {
     /* global ParseInt and parseFloat should be defined already or delayed */
-    JS_ALIAS_BASE_DEF("parseInt", "parseInt", 0 ),
-    JS_ALIAS_BASE_DEF("parseFloat", "parseFloat", 0 ),
-    JS_CFUNC_DEF("isNaN", 1, js_number_isNaN ),
-    JS_CFUNC_DEF("isFinite", 1, js_number_isFinite ),
-    JS_CFUNC_DEF("isInteger", 1, js_number_isInteger ),
-    JS_CFUNC_DEF("isSafeInteger", 1, js_number_isSafeInteger ),
-    JS_PROP_DOUBLE_DEF("MAX_VALUE", 1.7976931348623157e+308, 0 ),
-    JS_PROP_DOUBLE_DEF("MIN_VALUE", 5e-324, 0 ),
-    JS_PROP_DOUBLE_DEF("EPSILON", 2.220446049250313e-16, 0 ), /* ES6 */
-    JS_PROP_DOUBLE_DEF("MAX_SAFE_INTEGER", 9007199254740991.0, 0 ), /* ES6 */
-    JS_PROP_DOUBLE_DEF("MIN_SAFE_INTEGER", -9007199254740991.0, 0 ), /* ES6 */
+    JS_ALIAS_BASE_DEF(&builtin[JS_ATOM_parseInt], &builtin[JS_ATOM_parseInt], 0 ),
+    JS_ALIAS_BASE_DEF(&builtin[JS_ATOM_parseFloat], &builtin[JS_ATOM_parseFloat], 0 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isNaN], 1, js_number_isNaN ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isFinite], 1, js_number_isFinite ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isInteger], 1, js_number_isInteger ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isSafeInteger], 1, js_number_isSafeInteger ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MAX_VALUE], 1.7976931348623157e+308, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MIN_VALUE], 5e-324, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_EPSILON], 2.220446049250313e-16, 0 ), /* ES6 */
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MAX_SAFE_INTEGER], 9007199254740991.0, 0 ), /* ES6 */
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_MIN_SAFE_INTEGER], -9007199254740991.0, 0 ), /* ES6 */
     // workarounds for msvc & djgpp where NAN and INFINITY
     // are not compile-time expressions
-    JS_PROP_U2D_DEF("NaN",               0x7FF8ull<<48, 0 ),
-    JS_PROP_U2D_DEF("NEGATIVE_INFINITY", 0xFFF0ull<<48, 0 ),
-    JS_PROP_U2D_DEF("POSITIVE_INFINITY", 0x7FF0ull<<48, 0 ),
+    JS_PROP_U2D_DEF(&builtin[JS_ATOM_NaN],               0x7FF8ull<<48, 0 ),
+    JS_PROP_U2D_DEF(&builtin[JS_ATOM_NEGATIVE_INFINITY], 0xFFF0ull<<48, 0 ),
+    JS_PROP_U2D_DEF(&builtin[JS_ATOM_POSITIVE_INFINITY], 0x7FF0ull<<48, 0 ),
 };
 
 static JSValue js_thisNumberValue(JSContext *ctx, JSValueConst this_val)
@@ -47349,12 +47725,12 @@ static JSValue js_number_toPrecision(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_number_proto_funcs[] = {
-    JS_CFUNC_DEF("toExponential", 1, js_number_toExponential ),
-    JS_CFUNC_DEF("toFixed", 1, js_number_toFixed ),
-    JS_CFUNC_DEF("toPrecision", 1, js_number_toPrecision ),
-    JS_CFUNC_MAGIC_DEF("toString", 1, js_number_toString, 0 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleString", 0, js_number_toString, 1 ),
-    JS_CFUNC_DEF("valueOf", 0, js_number_valueOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toExponential], 1, js_number_toExponential ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toFixed], 1, js_number_toFixed ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toPrecision], 1, js_number_toPrecision ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toString], 1, js_number_toString, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleString], 0, js_number_toString, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_number_valueOf ),
 };
 
 static JSValue js_parseInt(JSContext *ctx, JSValueConst this_val,
@@ -47448,8 +47824,8 @@ static JSValue js_boolean_valueOf(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_boolean_proto_funcs[] = {
-    JS_CFUNC_DEF("toString", 0, js_boolean_toString ),
-    JS_CFUNC_DEF("valueOf", 0, js_boolean_valueOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_boolean_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_boolean_valueOf ),
 };
 
 /* String */
@@ -49151,70 +49527,70 @@ static JSValue js_string_CreateHTML(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_string_funcs[] = {
-    JS_CFUNC_DEF("fromCharCode", 1, js_string_fromCharCode ),
-    JS_CFUNC_DEF("fromCodePoint", 1, js_string_fromCodePoint ),
-    JS_CFUNC_DEF("raw", 1, js_string_raw ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fromCharCode], 1, js_string_fromCharCode ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fromCodePoint], 1, js_string_fromCodePoint ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_raw], 1, js_string_raw ),
 };
 
 static const JSCFunctionListEntry js_string_proto_funcs[] = {
-    JS_PROP_INT32_DEF("length", 0, JS_PROP_CONFIGURABLE ),
-    JS_CFUNC_DEF("at", 1, js_string_at ),
-    JS_CFUNC_DEF("charCodeAt", 1, js_string_charCodeAt ),
-    JS_CFUNC_DEF("charAt", 1, js_string_charAt ),
-    JS_CFUNC_DEF("concat", 1, js_string_concat ),
-    JS_CFUNC_DEF("codePointAt", 1, js_string_codePointAt ),
-    JS_CFUNC_DEF("isWellFormed", 0, js_string_isWellFormed ),
-    JS_CFUNC_DEF("toWellFormed", 0, js_string_toWellFormed ),
-    JS_CFUNC_MAGIC_DEF("indexOf", 1, js_string_indexOf, 0 ),
-    JS_CFUNC_MAGIC_DEF("lastIndexOf", 1, js_string_indexOf, 1 ),
-    JS_CFUNC_MAGIC_DEF("includes", 1, js_string_includes, 0 ),
-    JS_CFUNC_MAGIC_DEF("endsWith", 1, js_string_includes, 2 ),
-    JS_CFUNC_MAGIC_DEF("startsWith", 1, js_string_includes, 1 ),
-    JS_CFUNC_MAGIC_DEF("match", 1, js_string_match, JS_ATOM_Symbol_match ),
-    JS_CFUNC_MAGIC_DEF("matchAll", 1, js_string_match, JS_ATOM_Symbol_matchAll ),
-    JS_CFUNC_MAGIC_DEF("search", 1, js_string_match, JS_ATOM_Symbol_search ),
-    JS_CFUNC_DEF("split", 2, js_string_split ),
-    JS_CFUNC_DEF("substring", 2, js_string_substring ),
-    JS_CFUNC_DEF("substr", 2, js_string_substr ),
-    JS_CFUNC_DEF("slice", 2, js_string_slice ),
-    JS_CFUNC_DEF("repeat", 1, js_string_repeat ),
-    JS_CFUNC_MAGIC_DEF("replace", 2, js_string_replace, 0 ),
-    JS_CFUNC_MAGIC_DEF("replaceAll", 2, js_string_replace, 1 ),
-    JS_CFUNC_MAGIC_DEF("padEnd", 1, js_string_pad, 1 ),
-    JS_CFUNC_MAGIC_DEF("padStart", 1, js_string_pad, 0 ),
-    JS_CFUNC_MAGIC_DEF("trim", 0, js_string_trim, 3 ),
-    JS_CFUNC_MAGIC_DEF("trimEnd", 0, js_string_trim, 2 ),
-    JS_ALIAS_DEF("trimRight", "trimEnd" ),
-    JS_CFUNC_MAGIC_DEF("trimStart", 0, js_string_trim, 1 ),
-    JS_ALIAS_DEF("trimLeft", "trimStart" ),
-    JS_CFUNC_DEF("toString", 0, js_string_toString ),
-    JS_CFUNC_DEF("valueOf", 0, js_string_toString ),
-    JS_CFUNC_DEF("localeCompare", 1, js_string_localeCompare ),
-    JS_CFUNC_DEF("normalize", 0, js_string_normalize ),
-    JS_CFUNC_MAGIC_DEF("toLowerCase", 0, js_string_toLowerCase, 1 ),
-    JS_CFUNC_MAGIC_DEF("toUpperCase", 0, js_string_toLowerCase, 0 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleLowerCase", 0, js_string_toLowerCase, 1 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleUpperCase", 0, js_string_toLowerCase, 0 ),
-    JS_CFUNC_MAGIC_DEF("[Symbol.iterator]", 0, js_create_array_iterator, JS_ITERATOR_KIND_VALUE | 4 ),
+    JS_PROP_INT32_DEF(&builtin[JS_ATOM_length], 0, JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_at], 1, js_string_at ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_charCodeAt], 1, js_string_charCodeAt ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_charAt], 1, js_string_charAt ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_concat], 1, js_string_concat ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_codePointAt], 1, js_string_codePointAt ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isWellFormed], 0, js_string_isWellFormed ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toWellFormed], 0, js_string_toWellFormed ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_indexOf], 1, js_string_indexOf, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_lastIndexOf], 1, js_string_indexOf, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_includes], 1, js_string_includes, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_endsWith], 1, js_string_includes, 2 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_startsWith], 1, js_string_includes, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_match], 1, js_string_match, JS_ATOM_Symbol_match ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_matchAll], 1, js_string_match, JS_ATOM_Symbol_matchAll ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_search], 1, js_string_match, JS_ATOM_Symbol_search ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_split], 2, js_string_split ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_substring], 2, js_string_substring ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_substr], 2, js_string_substr ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_slice], 2, js_string_slice ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_repeat], 1, js_string_repeat ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_replace], 2, js_string_replace, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_replaceAll], 2, js_string_replace, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_padEnd], 1, js_string_pad, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_padStart], 1, js_string_pad, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_trim], 0, js_string_trim, 3 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_trimEnd], 0, js_string_trim, 2 ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_trimRight], &builtin[JS_ATOM_trimEnd] ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_trimStart], 0, js_string_trim, 1 ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_trimLeft], &builtin[JS_ATOM_trimStart] ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_string_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_string_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_localeCompare], 1, js_string_localeCompare ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_normalize], 0, js_string_normalize ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLowerCase], 0, js_string_toLowerCase, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toUpperCase], 0, js_string_toLowerCase, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleLowerCase], 0, js_string_toLowerCase, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleUpperCase], 0, js_string_toLowerCase, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_Symbol_iterator], 0, js_create_array_iterator, JS_ITERATOR_KIND_VALUE | 4 ),
     /* ES6 Annex B 2.3.2 etc. */
-    JS_CFUNC_MAGIC_DEF("anchor", 1, js_string_CreateHTML, magic_string_anchor ),
-    JS_CFUNC_MAGIC_DEF("big", 0, js_string_CreateHTML, magic_string_big ),
-    JS_CFUNC_MAGIC_DEF("blink", 0, js_string_CreateHTML, magic_string_blink ),
-    JS_CFUNC_MAGIC_DEF("bold", 0, js_string_CreateHTML, magic_string_bold ),
-    JS_CFUNC_MAGIC_DEF("fixed", 0, js_string_CreateHTML, magic_string_fixed ),
-    JS_CFUNC_MAGIC_DEF("fontcolor", 1, js_string_CreateHTML, magic_string_fontcolor ),
-    JS_CFUNC_MAGIC_DEF("fontsize", 1, js_string_CreateHTML, magic_string_fontsize ),
-    JS_CFUNC_MAGIC_DEF("italics", 0, js_string_CreateHTML, magic_string_italics ),
-    JS_CFUNC_MAGIC_DEF("link", 1, js_string_CreateHTML, magic_string_link ),
-    JS_CFUNC_MAGIC_DEF("small", 0, js_string_CreateHTML, magic_string_small ),
-    JS_CFUNC_MAGIC_DEF("strike", 0, js_string_CreateHTML, magic_string_strike ),
-    JS_CFUNC_MAGIC_DEF("sub", 0, js_string_CreateHTML, magic_string_sub ),
-    JS_CFUNC_MAGIC_DEF("sup", 0, js_string_CreateHTML, magic_string_sup ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_anchor], 1, js_string_CreateHTML, magic_string_anchor ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_big], 0, js_string_CreateHTML, magic_string_big ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_blink], 0, js_string_CreateHTML, magic_string_blink ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_bold], 0, js_string_CreateHTML, magic_string_bold ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_fixed], 0, js_string_CreateHTML, magic_string_fixed ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_fontcolor], 1, js_string_CreateHTML, magic_string_fontcolor ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_fontsize], 1, js_string_CreateHTML, magic_string_fontsize ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_italics], 0, js_string_CreateHTML, magic_string_italics ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_link], 1, js_string_CreateHTML, magic_string_link ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_small], 0, js_string_CreateHTML, magic_string_small ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_strike], 0, js_string_CreateHTML, magic_string_strike ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sub], 0, js_string_CreateHTML, magic_string_sub ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sup], 0, js_string_CreateHTML, magic_string_sup ),
 };
 
 static const JSCFunctionListEntry js_string_iterator_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_string_iterator_next, 0 ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "String Iterator", JS_PROP_CONFIGURABLE ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_string_iterator_next, 0 ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "String Iterator", JS_PROP_CONFIGURABLE ),
 };
 
 
@@ -49705,68 +50081,91 @@ static double js_math_log10(double d) { return log10(d); }
 static double js_math_cbrt(double d) { return cbrt(d); }
 
 static const JSCFunctionListEntry js_math_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("min", 2, js_math_min_max, 0 ),
-    JS_CFUNC_MAGIC_DEF("max", 2, js_math_min_max, 1 ),
-    JS_CFUNC_SPECIAL_DEF("abs", 1, f_f, js_math_fabs ),
-    JS_CFUNC_SPECIAL_DEF("floor", 1, f_f, js_math_floor ),
-    JS_CFUNC_SPECIAL_DEF("ceil", 1, f_f, js_math_ceil ),
-    JS_CFUNC_SPECIAL_DEF("round", 1, f_f, js_math_round ),
-    JS_CFUNC_SPECIAL_DEF("sqrt", 1, f_f, js_math_sqrt ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_min], 2, js_math_min_max, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_max], 2, js_math_min_max, 1 ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_abs], 1, f_f, js_math_fabs ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_floor], 1, f_f, js_math_floor ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_ceil], 1, f_f, js_math_ceil ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_round], 1, f_f, js_math_round ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sqrt], 1, f_f, js_math_sqrt ),
 
-    JS_CFUNC_SPECIAL_DEF("acos", 1, f_f, js_math_acos ),
-    JS_CFUNC_SPECIAL_DEF("asin", 1, f_f, js_math_asin ),
-    JS_CFUNC_SPECIAL_DEF("atan", 1, f_f, js_math_atan ),
-    JS_CFUNC_SPECIAL_DEF("atan2", 2, f_f_f, js_math_atan2 ),
-    JS_CFUNC_SPECIAL_DEF("cos", 1, f_f, js_math_cos ),
-    JS_CFUNC_SPECIAL_DEF("exp", 1, f_f, js_math_exp ),
-    JS_CFUNC_SPECIAL_DEF("log", 1, f_f, js_math_log ),
-    JS_CFUNC_SPECIAL_DEF("pow", 2, f_f_f, js_math_pow ),
-    JS_CFUNC_SPECIAL_DEF("sin", 1, f_f, js_math_sin ),
-    JS_CFUNC_SPECIAL_DEF("tan", 1, f_f, js_math_tan ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_acos], 1, f_f, js_math_acos ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_asin], 1, f_f, js_math_asin ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_atan], 1, f_f, js_math_atan ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_atan2], 2, f_f_f, js_math_atan2 ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_cos], 1, f_f, js_math_cos ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_exp], 1, f_f, js_math_exp ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log], 1, f_f, js_math_log ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_pow], 2, f_f_f, js_math_pow ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sin], 1, f_f, js_math_sin ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_tan], 1, f_f, js_math_tan ),
     /* ES6 */
-    JS_CFUNC_SPECIAL_DEF("trunc", 1, f_f, js_math_trunc ),
-    JS_CFUNC_SPECIAL_DEF("sign", 1, f_f, js_math_sign ),
-    JS_CFUNC_SPECIAL_DEF("cosh", 1, f_f, js_math_cosh ),
-    JS_CFUNC_SPECIAL_DEF("sinh", 1, f_f, js_math_sinh ),
-    JS_CFUNC_SPECIAL_DEF("tanh", 1, f_f, js_math_tanh ),
-    JS_CFUNC_SPECIAL_DEF("acosh", 1, f_f, js_math_acosh ),
-    JS_CFUNC_SPECIAL_DEF("asinh", 1, f_f, js_math_asinh ),
-    JS_CFUNC_SPECIAL_DEF("atanh", 1, f_f, js_math_atanh ),
-    JS_CFUNC_SPECIAL_DEF("expm1", 1, f_f, js_math_expm1 ),
-    JS_CFUNC_SPECIAL_DEF("log1p", 1, f_f, js_math_log1p ),
-    JS_CFUNC_SPECIAL_DEF("log2", 1, f_f, js_math_log2 ),
-    JS_CFUNC_SPECIAL_DEF("log10", 1, f_f, js_math_log10 ),
-    JS_CFUNC_SPECIAL_DEF("cbrt", 1, f_f, js_math_cbrt ),
-    JS_CFUNC_DEF("hypot", 2, js_math_hypot ),
-    JS_CFUNC_DEF("random", 0, js_math_random ),
-    JS_CFUNC_SPECIAL_DEF("f16round", 1, f_f, js_math_f16round ),
-    JS_CFUNC_SPECIAL_DEF("fround", 1, f_f, js_math_fround ),
-    JS_CFUNC_DEF("imul", 2, js_math_imul ),
-    JS_CFUNC_DEF("clz32", 1, js_math_clz32 ),
-    JS_CFUNC_DEF("sumPrecise", 1, js_math_sumPrecise ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Math", JS_PROP_CONFIGURABLE ),
-    JS_PROP_DOUBLE_DEF("E", 2.718281828459045, 0 ),
-    JS_PROP_DOUBLE_DEF("LN10", 2.302585092994046, 0 ),
-    JS_PROP_DOUBLE_DEF("LN2", 0.6931471805599453, 0 ),
-    JS_PROP_DOUBLE_DEF("LOG2E", 1.4426950408889634, 0 ),
-    JS_PROP_DOUBLE_DEF("LOG10E", 0.4342944819032518, 0 ),
-    JS_PROP_DOUBLE_DEF("PI", 3.141592653589793, 0 ),
-    JS_PROP_DOUBLE_DEF("SQRT1_2", 0.7071067811865476, 0 ),
-    JS_PROP_DOUBLE_DEF("SQRT2", 1.4142135623730951, 0 ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_trunc], 1, f_f, js_math_trunc ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sign], 1, f_f, js_math_sign ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_cosh], 1, f_f, js_math_cosh ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_sinh], 1, f_f, js_math_sinh ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_tanh], 1, f_f, js_math_tanh ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_acosh], 1, f_f, js_math_acosh ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_asinh], 1, f_f, js_math_asinh ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_atanh], 1, f_f, js_math_atanh ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_expm1], 1, f_f, js_math_expm1 ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log1p], 1, f_f, js_math_log1p ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log2], 1, f_f, js_math_log2 ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_log10], 1, f_f, js_math_log10 ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_cbrt], 1, f_f, js_math_cbrt ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_hypot], 2, js_math_hypot ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_random], 0, js_math_random ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_f16round], 1, f_f, js_math_f16round ),
+    JS_CFUNC_SPECIAL_DEF(&builtin[JS_ATOM_fround], 1, f_f, js_math_fround ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_imul], 2, js_math_imul ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_clz32], 1, js_math_clz32 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_sumPrecise], 1, js_math_sumPrecise ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Math", JS_PROP_CONFIGURABLE ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_E], 2.718281828459045, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LN10], 2.302585092994046, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LN2], 0.6931471805599453, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LOG2E], 1.4426950408889634, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_LOG10E], 0.4342944819032518, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_PI], 3.141592653589793, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_SQRT1_2], 0.7071067811865476, 0 ),
+    JS_PROP_DOUBLE_DEF(&builtin[JS_ATOM_SQRT2], 1.4142135623730951, 0 ),
 };
 
 static const JSCFunctionListEntry js_math_obj[] = {
-    JS_OBJECT_DEF("Math", js_math_funcs, countof(js_math_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+    JS_OBJECT_DEF(&builtin[JS_ATOM_Math], js_math_funcs, countof(js_math_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
 };
 
 /* Date */
 
+// Returns the current time in nanoseconds since the Unix epoch.
+static int64_t js_realtime_ns(JSRuntime *rt)
+{
+    if (rt->realtime_clock)
+        return rt->realtime_clock(rt->clock_opaque);
+#ifdef QJS_DISABLE_OS_CLOCK
+    return 0;
+#else
+    return js__gettimeofday_us() * 1000;
+#endif
+}
+
+// Returns the current time in nanoseconds. Only the difference between
+// two readings has meaning.
+static int64_t js_monotonic_ns(JSRuntime *rt)
+{
+    if (rt->monotonic_clock)
+        return rt->monotonic_clock(rt->clock_opaque);
+#ifdef QJS_DISABLE_OS_CLOCK
+    return 0;
+#else
+    return js__hrtime_ns();
+#endif
+}
+
+#ifndef QJS_DISABLE_OS_CLOCK
 /* OS dependent. d = argv[0] is in ms from 1970. Return the difference
    between UTC time and local time 'd' in minutes */
-static int getTimezoneOffset(JSRuntime *rt, int64_t time) {
-    // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
-    if (rt->time_zone_offset_handler)
-        return -rt->time_zone_offset_handler(rt->time_zone_offset_opaque, time) / 60;
+static int os_timezone_offset(int64_t time) {
 #if defined(_WIN32)
     DWORD r;
     TIME_ZONE_INFORMATION t;
@@ -49814,6 +50213,33 @@ static int getTimezoneOffset(JSRuntime *rt, int64_t time) {
 #else
     return -tm.tm_gmtoff / 60;
 #endif /* NO_TM_GMTOFF */
+#endif
+}
+#endif // QJS_DISABLE_OS_CLOCK
+
+// Returns the difference in minutes between UTC and local time at |time|,
+// in milliseconds since the Unix epoch.
+static int getTimezoneOffset(JSRuntime *rt, int64_t time)
+{
+    int offset;
+
+    // https://tc39.es/ecma262/#sec-local-time-zone-adjustment
+    if (rt->time_zone_offset_handler)
+        return -rt->time_zone_offset_handler(rt->time_zone_offset_opaque, time) / 60;
+
+    if (rt->timezone_offset) {
+        offset = rt->timezone_offset(rt->clock_opaque, time);
+        // keep a misbehaving callback from pushing dates out of range
+        if (offset < -24 * 60)
+            offset = -24 * 60;
+        if (offset > 24 * 60)
+            offset = 24 * 60;
+        return offset;
+    }
+#ifdef QJS_DISABLE_OS_CLOCK
+    return 0;
+#else
+    return os_timezone_offset(time);
 #endif
 }
 
@@ -51418,35 +51844,35 @@ done:
 }
 
 static const JSCFunctionListEntry js_regexp_funcs[] = {
-    JS_CFUNC_DEF("escape", 1, js_regexp_escape ),
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_escape], 1, js_regexp_escape ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static const JSCFunctionListEntry js_regexp_proto_funcs[] = {
-    JS_CGETSET_DEF("flags", js_regexp_get_flags, NULL ),
-    JS_CGETSET_DEF("source", js_regexp_get_source, NULL ),
-    JS_CGETSET_MAGIC_DEF("global", js_regexp_get_flag, NULL, LRE_FLAG_GLOBAL ),
-    JS_CGETSET_MAGIC_DEF("ignoreCase", js_regexp_get_flag, NULL, LRE_FLAG_IGNORECASE ),
-    JS_CGETSET_MAGIC_DEF("multiline", js_regexp_get_flag, NULL, LRE_FLAG_MULTILINE ),
-    JS_CGETSET_MAGIC_DEF("dotAll", js_regexp_get_flag, NULL, LRE_FLAG_DOTALL ),
-    JS_CGETSET_MAGIC_DEF("unicode", js_regexp_get_flag, NULL, LRE_FLAG_UNICODE ),
-    JS_CGETSET_MAGIC_DEF("unicodeSets", js_regexp_get_flag, NULL, LRE_FLAG_UNICODE_SETS ),
-    JS_CGETSET_MAGIC_DEF("sticky", js_regexp_get_flag, NULL, LRE_FLAG_STICKY ),
-    JS_CGETSET_MAGIC_DEF("hasIndices", js_regexp_get_flag, NULL, LRE_FLAG_INDICES ),
-    JS_CFUNC_DEF("exec", 1, js_regexp_exec ),
-    JS_CFUNC_DEF("compile", 2, js_regexp_compile ),
-    JS_CFUNC_DEF("test", 1, js_regexp_test ),
-    JS_CFUNC_DEF("toString", 0, js_regexp_toString ),
-    JS_CFUNC_DEF("[Symbol.replace]", 2, js_regexp_Symbol_replace ),
-    JS_CFUNC_DEF("[Symbol.match]", 1, js_regexp_Symbol_match ),
-    JS_CFUNC_DEF("[Symbol.matchAll]", 1, js_regexp_Symbol_matchAll ),
-    JS_CFUNC_DEF("[Symbol.search]", 1, js_regexp_Symbol_search ),
-    JS_CFUNC_DEF("[Symbol.split]", 2, js_regexp_Symbol_split ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_flags], js_regexp_get_flags, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_source], js_regexp_get_source, NULL ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_global], js_regexp_get_flag, NULL, LRE_FLAG_GLOBAL ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_ignoreCase], js_regexp_get_flag, NULL, LRE_FLAG_IGNORECASE ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_multiline], js_regexp_get_flag, NULL, LRE_FLAG_MULTILINE ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_dotAll], js_regexp_get_flag, NULL, LRE_FLAG_DOTALL ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_unicode], js_regexp_get_flag, NULL, LRE_FLAG_UNICODE ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_unicodeSets], js_regexp_get_flag, NULL, LRE_FLAG_UNICODE_SETS ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_sticky], js_regexp_get_flag, NULL, LRE_FLAG_STICKY ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_hasIndices], js_regexp_get_flag, NULL, LRE_FLAG_INDICES ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_exec], 1, js_regexp_exec ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_compile], 2, js_regexp_compile ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_test], 1, js_regexp_test ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_regexp_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_replace], 2, js_regexp_Symbol_replace ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_match], 1, js_regexp_Symbol_match ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_matchAll], 1, js_regexp_Symbol_matchAll ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_search], 1, js_regexp_Symbol_search ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_split], 2, js_regexp_Symbol_split ),
 };
 
 static const JSCFunctionListEntry js_regexp_string_iterator_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_regexp_string_iterator_next, 0 ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "RegExp String Iterator", JS_PROP_CONFIGURABLE ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_regexp_string_iterator_next, 0 ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "RegExp String Iterator", JS_PROP_CONFIGURABLE ),
 };
 
 void JS_AddIntrinsicRegExpCompiler(JSContext *ctx)
@@ -52511,15 +52937,15 @@ static JSValue js_json_stringify(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_json_funcs[] = {
-    JS_CFUNC_DEF("isRawJSON", 1, js_json_isRawJSON ),
-    JS_CFUNC_DEF("parse", 2, js_json_parse ),
-    JS_CFUNC_DEF("rawJSON", 1, js_json_rawJSON ),
-    JS_CFUNC_DEF("stringify", 3, js_json_stringify ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "JSON", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isRawJSON], 1, js_json_isRawJSON ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_parse], 2, js_json_parse ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_rawJSON], 1, js_json_rawJSON ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_stringify], 3, js_json_stringify ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "JSON", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_json_obj[] = {
-    JS_OBJECT_DEF("JSON", js_json_funcs, countof(js_json_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+    JS_OBJECT_DEF(&builtin[JS_ATOM_JSON], js_json_funcs, countof(js_json_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
 };
 
 static const JSClassShortDef js_json_class_def[] = {
@@ -52684,24 +53110,24 @@ static JSValue js_reflect_ownKeys(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_reflect_funcs[] = {
-    JS_CFUNC_DEF("apply", 3, js_reflect_apply ),
-    JS_CFUNC_DEF("construct", 2, js_reflect_construct ),
-    JS_CFUNC_MAGIC_DEF("defineProperty", 3, js_object_defineProperty, 1 ),
-    JS_CFUNC_DEF("deleteProperty", 2, js_reflect_deleteProperty ),
-    JS_CFUNC_DEF("get", 2, js_reflect_get ),
-    JS_CFUNC_MAGIC_DEF("getOwnPropertyDescriptor", 2, js_object_getOwnPropertyDescriptor, 1 ),
-    JS_CFUNC_MAGIC_DEF("getPrototypeOf", 1, js_object_getPrototypeOf, 1 ),
-    JS_CFUNC_DEF("has", 2, js_reflect_has ),
-    JS_CFUNC_MAGIC_DEF("isExtensible", 1, js_object_isExtensible, 1 ),
-    JS_CFUNC_DEF("ownKeys", 1, js_reflect_ownKeys ),
-    JS_CFUNC_MAGIC_DEF("preventExtensions", 1, js_object_preventExtensions, 1 ),
-    JS_CFUNC_DEF("set", 3, js_reflect_set ),
-    JS_CFUNC_DEF("setPrototypeOf", 2, js_reflect_setPrototypeOf ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Reflect", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_apply], 3, js_reflect_apply ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_construct], 2, js_reflect_construct ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_defineProperty], 3, js_object_defineProperty, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_deleteProperty], 2, js_reflect_deleteProperty ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_get], 2, js_reflect_get ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getOwnPropertyDescriptor], 2, js_object_getOwnPropertyDescriptor, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getPrototypeOf], 1, js_object_getPrototypeOf, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_has], 2, js_reflect_has ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isExtensible], 1, js_object_isExtensible, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_ownKeys], 1, js_reflect_ownKeys ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_preventExtensions], 1, js_object_preventExtensions, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_set], 3, js_reflect_set ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_setPrototypeOf], 2, js_reflect_setPrototypeOf ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Reflect", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_reflect_obj[] = {
-    JS_OBJECT_DEF("Reflect", js_reflect_funcs, countof(js_reflect_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+    JS_OBJECT_DEF(&builtin[JS_ATOM_Reflect], js_reflect_funcs, countof(js_reflect_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
 };
 
 /* Proxy */
@@ -53677,7 +54103,7 @@ static JSValue js_proxy_revocable(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_proxy_funcs[] = {
-    JS_CFUNC_DEF("revocable", 2, js_proxy_revocable ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_revocable], 2, js_proxy_revocable ),
 };
 
 static const JSClassShortDef js_proxy_class_def[] = {
@@ -53824,12 +54250,12 @@ static JSValue js_symbol_get_description(JSContext *ctx, JSValueConst this_val)
 }
 
 static const JSCFunctionListEntry js_symbol_proto_funcs[] = {
-    JS_CFUNC_DEF("toString", 0, js_symbol_toString ),
-    JS_CFUNC_DEF("valueOf", 0, js_symbol_valueOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_symbol_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_symbol_valueOf ),
     // XXX: should have writable: false
-    JS_CFUNC_DEF("[Symbol.toPrimitive]", 1, js_symbol_valueOf ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Symbol", JS_PROP_CONFIGURABLE ),
-    JS_CGETSET_DEF("description", js_symbol_get_description, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_toPrimitive], 1, js_symbol_valueOf ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Symbol", JS_PROP_CONFIGURABLE ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_description], js_symbol_get_description, NULL ),
 };
 
 static JSValue js_symbol_for(JSContext *ctx, JSValueConst this_val,
@@ -53857,23 +54283,23 @@ static JSValue js_symbol_keyFor(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_symbol_funcs[] = {
-    JS_CFUNC_DEF("for", 1, js_symbol_for ),
-    JS_CFUNC_DEF("keyFor", 1, js_symbol_keyFor ),
-    JS_PROP_SYMBOL_DEF("toPrimitive", JS_ATOM_Symbol_toPrimitive, 0),
-    JS_PROP_SYMBOL_DEF("iterator", JS_ATOM_Symbol_iterator, 0),
-    JS_PROP_SYMBOL_DEF("match", JS_ATOM_Symbol_match, 0),
-    JS_PROP_SYMBOL_DEF("matchAll", JS_ATOM_Symbol_matchAll, 0),
-    JS_PROP_SYMBOL_DEF("replace", JS_ATOM_Symbol_replace, 0),
-    JS_PROP_SYMBOL_DEF("search", JS_ATOM_Symbol_search, 0),
-    JS_PROP_SYMBOL_DEF("split", JS_ATOM_Symbol_split, 0),
-    JS_PROP_SYMBOL_DEF("toStringTag", JS_ATOM_Symbol_toStringTag, 0),
-    JS_PROP_SYMBOL_DEF("isConcatSpreadable", JS_ATOM_Symbol_isConcatSpreadable, 0),
-    JS_PROP_SYMBOL_DEF("hasInstance", JS_ATOM_Symbol_hasInstance, 0),
-    JS_PROP_SYMBOL_DEF("species", JS_ATOM_Symbol_species, 0),
-    JS_PROP_SYMBOL_DEF("unscopables", JS_ATOM_Symbol_unscopables, 0),
-    JS_PROP_SYMBOL_DEF("asyncIterator", JS_ATOM_Symbol_asyncIterator, 0),
-    JS_PROP_SYMBOL_DEF("dispose", JS_ATOM_Symbol_dispose, 0),
-    JS_PROP_SYMBOL_DEF("asyncDispose", JS_ATOM_Symbol_asyncDispose, 0),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_for], 1, js_symbol_for ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_keyFor], 1, js_symbol_keyFor ),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_toPrimitive], JS_ATOM_Symbol_toPrimitive, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_iterator], JS_ATOM_Symbol_iterator, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_match], JS_ATOM_Symbol_match, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_matchAll], JS_ATOM_Symbol_matchAll, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_replace], JS_ATOM_Symbol_replace, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_search], JS_ATOM_Symbol_search, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_split], JS_ATOM_Symbol_split, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_toStringTag], JS_ATOM_Symbol_toStringTag, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_isConcatSpreadable], JS_ATOM_Symbol_isConcatSpreadable, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_hasInstance], JS_ATOM_Symbol_hasInstance, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_species], JS_ATOM_Symbol_species, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_unscopables], JS_ATOM_Symbol_unscopables, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_asyncIterator], JS_ATOM_Symbol_asyncIterator, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_dispose], JS_ATOM_Symbol_dispose, 0),
+    JS_PROP_SYMBOL_DEF(&builtin[JS_ATOM_asyncDispose], JS_ATOM_Symbol_asyncDispose, 0),
 };
 
 /* Set/Map/WeakSet/WeakMap */
@@ -55373,81 +55799,81 @@ fini:
 }
 
 static const JSCFunctionListEntry js_map_funcs[] = {
-    JS_CFUNC_DEF("groupBy", 2, js_map_groupBy ),
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_groupBy], 2, js_map_groupBy ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static const JSCFunctionListEntry js_set_funcs[] = {
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static const JSCFunctionListEntry js_map_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("set", 2, js_map_set, 0 ),
-    JS_CFUNC_MAGIC_DEF("get", 1, js_map_get, 0 ),
-    JS_CFUNC_MAGIC_DEF("getOrInsert", 2, js_map_getOrInsert,
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_set], 2, js_map_set, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_get], 1, js_map_get, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getOrInsert], 2, js_map_getOrInsert,
                        JS_CLASS_MAP<<1 | /*computed*/false ),
-    JS_CFUNC_MAGIC_DEF("getOrInsertComputed", 2, js_map_getOrInsert,
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getOrInsertComputed], 2, js_map_getOrInsert,
                        JS_CLASS_MAP<<1 | /*computed*/true ),
-    JS_CFUNC_MAGIC_DEF("has", 1, js_map_has, 0 ),
-    JS_CFUNC_MAGIC_DEF("delete", 1, js_map_delete, 0 ),
-    JS_CFUNC_MAGIC_DEF("clear", 0, js_map_clear, 0 ),
-    JS_CGETSET_MAGIC_DEF("size", js_map_get_size, NULL, 0),
-    JS_CFUNC_MAGIC_DEF("forEach", 1, js_map_forEach, 0 ),
-    JS_CFUNC_MAGIC_DEF("values", 0, js_create_map_iterator, (JS_ITERATOR_KIND_VALUE << 2) | 0 ),
-    JS_CFUNC_MAGIC_DEF("keys", 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY << 2) | 0 ),
-    JS_CFUNC_MAGIC_DEF("entries", 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY_AND_VALUE << 2) | 0 ),
-    JS_ALIAS_DEF("[Symbol.iterator]", "entries" ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Map", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_has], 1, js_map_has, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_delete], 1, js_map_delete, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_clear], 0, js_map_clear, 0 ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_size], js_map_get_size, NULL, 0),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_forEach], 1, js_map_forEach, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_values], 0, js_create_map_iterator, (JS_ITERATOR_KIND_VALUE << 2) | 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_keys], 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY << 2) | 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_entries], 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY_AND_VALUE << 2) | 0 ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_Symbol_iterator], &builtin[JS_ATOM_entries] ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Map", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_map_iterator_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_map_iterator_next, 0 ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Map Iterator", JS_PROP_CONFIGURABLE ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_map_iterator_next, 0 ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Map Iterator", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_set_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("add", 1, js_map_set, MAGIC_SET ),
-    JS_CFUNC_MAGIC_DEF("has", 1, js_map_has, MAGIC_SET ),
-    JS_CFUNC_MAGIC_DEF("delete", 1, js_map_delete, MAGIC_SET ),
-    JS_CFUNC_MAGIC_DEF("clear", 0, js_map_clear, MAGIC_SET ),
-    JS_CGETSET_MAGIC_DEF("size", js_map_get_size, NULL, MAGIC_SET ),
-    JS_CFUNC_MAGIC_DEF("forEach", 1, js_map_forEach, MAGIC_SET ),
-    JS_CFUNC_DEF("isDisjointFrom", 1, js_set_isDisjointFrom ),
-    JS_CFUNC_DEF("isSubsetOf", 1, js_set_isSubsetOf ),
-    JS_CFUNC_DEF("isSupersetOf", 1, js_set_isSupersetOf ),
-    JS_CFUNC_DEF("intersection", 1, js_set_intersection ),
-    JS_CFUNC_DEF("difference", 1, js_set_difference ),
-    JS_CFUNC_DEF("symmetricDifference", 1, js_set_symmetricDifference ),
-    JS_CFUNC_DEF("union", 1, js_set_union ),
-    JS_CFUNC_MAGIC_DEF("values", 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY << 2) | MAGIC_SET ),
-    JS_ALIAS_DEF("keys", "values" ),
-    JS_ALIAS_DEF("[Symbol.iterator]", "values" ),
-    JS_CFUNC_MAGIC_DEF("entries", 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY_AND_VALUE << 2) | MAGIC_SET ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Set", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_add], 1, js_map_set, MAGIC_SET ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_has], 1, js_map_has, MAGIC_SET ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_delete], 1, js_map_delete, MAGIC_SET ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_clear], 0, js_map_clear, MAGIC_SET ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_size], js_map_get_size, NULL, MAGIC_SET ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_forEach], 1, js_map_forEach, MAGIC_SET ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isDisjointFrom], 1, js_set_isDisjointFrom ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isSubsetOf], 1, js_set_isSubsetOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isSupersetOf], 1, js_set_isSupersetOf ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_intersection], 1, js_set_intersection ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_difference], 1, js_set_difference ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_symmetricDifference], 1, js_set_symmetricDifference ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_union], 1, js_set_union ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_values], 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY << 2) | MAGIC_SET ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_keys], &builtin[JS_ATOM_values] ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_Symbol_iterator], &builtin[JS_ATOM_values] ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_entries], 0, js_create_map_iterator, (JS_ITERATOR_KIND_KEY_AND_VALUE << 2) | MAGIC_SET ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Set", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_set_iterator_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 0, js_map_iterator_next, MAGIC_SET ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Set Iterator", JS_PROP_CONFIGURABLE ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 0, js_map_iterator_next, MAGIC_SET ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Set Iterator", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_weak_map_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("set", 2, js_map_set, MAGIC_WEAK ),
-    JS_CFUNC_MAGIC_DEF("get", 1, js_map_get, MAGIC_WEAK ),
-    JS_CFUNC_MAGIC_DEF("getOrInsert", 2, js_map_getOrInsert,
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_set], 2, js_map_set, MAGIC_WEAK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_get], 1, js_map_get, MAGIC_WEAK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getOrInsert], 2, js_map_getOrInsert,
                        JS_CLASS_WEAKMAP<<1 | /*computed*/false ),
-    JS_CFUNC_MAGIC_DEF("getOrInsertComputed", 2, js_map_getOrInsert,
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getOrInsertComputed], 2, js_map_getOrInsert,
                        JS_CLASS_WEAKMAP<<1 | /*computed*/true ),
-    JS_CFUNC_MAGIC_DEF("has", 1, js_map_has, MAGIC_WEAK ),
-    JS_CFUNC_MAGIC_DEF("delete", 1, js_map_delete, MAGIC_WEAK ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "WeakMap", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_has], 1, js_map_has, MAGIC_WEAK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_delete], 1, js_map_delete, MAGIC_WEAK ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WeakMap", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_weak_set_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("add", 1, js_map_set, MAGIC_SET | MAGIC_WEAK ),
-    JS_CFUNC_MAGIC_DEF("has", 1, js_map_has, MAGIC_SET | MAGIC_WEAK ),
-    JS_CFUNC_MAGIC_DEF("delete", 1, js_map_delete, MAGIC_SET | MAGIC_WEAK ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "WeakSet", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_add], 1, js_map_set, MAGIC_SET | MAGIC_WEAK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_has], 1, js_map_has, MAGIC_SET | MAGIC_WEAK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_delete], 1, js_map_delete, MAGIC_SET | MAGIC_WEAK ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WeakSet", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry * const js_map_proto_funcs_ptr[6] = {
@@ -55516,14 +55942,14 @@ int JS_AddIntrinsicMapSet(JSContext *ctx)
 
 /* Generator */
 static const JSCFunctionListEntry js_generator_function_proto_funcs[] = {
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "GeneratorFunction", JS_PROP_CONFIGURABLE),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "GeneratorFunction", JS_PROP_CONFIGURABLE),
 };
 
 static const JSCFunctionListEntry js_generator_proto_funcs[] = {
-    JS_ITERATOR_NEXT_DEF("next", 1, js_generator_next, GEN_MAGIC_NEXT ),
-    JS_ITERATOR_NEXT_DEF("return", 1, js_generator_next, GEN_MAGIC_RETURN ),
-    JS_ITERATOR_NEXT_DEF("throw", 1, js_generator_next, GEN_MAGIC_THROW ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Generator", JS_PROP_CONFIGURABLE),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_next], 1, js_generator_next, GEN_MAGIC_NEXT ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_return], 1, js_generator_next, GEN_MAGIC_RETURN ),
+    JS_ITERATOR_NEXT_DEF(&builtin[JS_ATOM_throw], 1, js_generator_next, GEN_MAGIC_THROW ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Generator", JS_PROP_CONFIGURABLE),
 };
 
 /* Explicit resource management */
@@ -56160,52 +56586,28 @@ static JSValue js_disposable_stack_get_disposed(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_disposable_stack_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("adopt", 2, js_disposable_stack_adopt, JS_CLASS_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("defer", 1, js_disposable_stack_defer, JS_CLASS_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("dispose", 0, js_disposable_stack_dispose, JS_CLASS_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("move", 0, js_disposable_stack_move, JS_CLASS_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("use", 1, js_disposable_stack_use, JS_CLASS_DISPOSABLE_STACK ),
-    JS_CGETSET_MAGIC_DEF("disposed", js_disposable_stack_get_disposed, NULL, JS_CLASS_DISPOSABLE_STACK ),
-    JS_ALIAS_DEF("[Symbol.dispose]", "dispose" ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "DisposableStack", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_adopt], 2, js_disposable_stack_adopt, JS_CLASS_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_defer], 1, js_disposable_stack_defer, JS_CLASS_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_dispose], 0, js_disposable_stack_dispose, JS_CLASS_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_move], 0, js_disposable_stack_move, JS_CLASS_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_use], 1, js_disposable_stack_use, JS_CLASS_DISPOSABLE_STACK ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_disposed], js_disposable_stack_get_disposed, NULL, JS_CLASS_DISPOSABLE_STACK ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_Symbol_dispose], &builtin[JS_ATOM_dispose] ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "DisposableStack", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_async_disposable_stack_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("adopt", 2, js_disposable_stack_adopt, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("defer", 1, js_disposable_stack_defer, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("disposeAsync", 0, js_disposable_stack_dispose, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("move", 0, js_disposable_stack_move, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
-    JS_CFUNC_MAGIC_DEF("use", 1, js_disposable_stack_use, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
-    JS_CGETSET_MAGIC_DEF("disposed", js_disposable_stack_get_disposed, NULL, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
-    JS_ALIAS_DEF("[Symbol.asyncDispose]", "disposeAsync" ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "AsyncDisposableStack", JS_PROP_CONFIGURABLE),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_adopt], 2, js_disposable_stack_adopt, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_defer], 1, js_disposable_stack_defer, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_disposeAsync], 0, js_disposable_stack_dispose, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_move], 0, js_disposable_stack_move, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_use], 1, js_disposable_stack_use, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_disposed], js_disposable_stack_get_disposed, NULL, JS_CLASS_ASYNC_DISPOSABLE_STACK ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_Symbol_asyncDispose], &builtin[JS_ATOM_disposeAsync] ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "AsyncDisposableStack", JS_PROP_CONFIGURABLE),
 };
 
 /* Promise */
-
-typedef struct JSPromiseData {
-    JSPromiseStateEnum promise_state;
-    /* 0=fulfill, 1=reject, list of JSPromiseReactionData.link */
-    struct list_head promise_reactions[2];
-    bool is_handled;
-    JSValue promise_result;
-} JSPromiseData;
-
-typedef struct JSPromiseFunctionDataResolved {
-    int ref_count;
-    bool already_resolved;
-} JSPromiseFunctionDataResolved;
-
-typedef struct JSPromiseFunctionData {
-    JSValue promise;
-    JSPromiseFunctionDataResolved *presolved;
-} JSPromiseFunctionData;
-
-typedef struct JSPromiseReactionData {
-    struct list_head link; /* not used in promise_reaction_job */
-    JSValue resolving_funcs[2];
-    JSValue handler;
-} JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
 {
@@ -56341,6 +56743,17 @@ void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
 {
     rt->host_promise_rejection_tracker = cb;
     rt->host_promise_rejection_tracker_opaque = opaque;
+}
+
+void JS_SetDynamicCodeHooks(JSRuntime *rt, const JSDynamicCodeHooks *hooks,
+                            void *opaque)
+{
+    memset(&rt->dynamic_code_hooks, 0, sizeof(rt->dynamic_code_hooks));
+    rt->dynamic_code_hooks_opaque = NULL;
+    if (hooks) {
+        rt->dynamic_code_hooks = *hooks;
+        rt->dynamic_code_hooks_opaque = opaque;
+    }
 }
 
 static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
@@ -57333,27 +57746,27 @@ static JSValue js_promise_finally(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_promise_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("resolve", 1, js_promise_resolve, 0 ),
-    JS_CFUNC_MAGIC_DEF("reject", 1, js_promise_resolve, 1 ),
-    JS_CFUNC_MAGIC_DEF("all", 1, js_promise_all, PROMISE_MAGIC_all ),
-    JS_CFUNC_MAGIC_DEF("allSettled", 1, js_promise_all, PROMISE_MAGIC_allSettled ),
-    JS_CFUNC_MAGIC_DEF("any", 1, js_promise_all, PROMISE_MAGIC_any ),
-    JS_CFUNC_DEF("try", 1, js_promise_try ),
-    JS_CFUNC_DEF("race", 1, js_promise_race ),
-    JS_CFUNC_DEF("withResolvers", 0, js_promise_withResolvers ),
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_resolve], 1, js_promise_resolve, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_reject], 1, js_promise_resolve, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_all], 1, js_promise_all, PROMISE_MAGIC_all ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_allSettled], 1, js_promise_all, PROMISE_MAGIC_allSettled ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_any], 1, js_promise_all, PROMISE_MAGIC_any ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_try], 1, js_promise_try ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_race], 1, js_promise_race ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_withResolvers], 0, js_promise_withResolvers ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL),
 };
 
 static const JSCFunctionListEntry js_promise_proto_funcs[] = {
-    JS_CFUNC_DEF("then", 2, js_promise_then ),
-    JS_CFUNC_DEF("catch", 1, js_promise_catch ),
-    JS_CFUNC_DEF("finally", 1, js_promise_finally ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Promise", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_then], 2, js_promise_then ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_catch], 1, js_promise_catch ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_finally], 1, js_promise_finally ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Promise", JS_PROP_CONFIGURABLE ),
 };
 
 /* AsyncFunction */
 static const JSCFunctionListEntry js_async_function_proto_funcs[] = {
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "AsyncFunction", JS_PROP_CONFIGURABLE ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "AsyncFunction", JS_PROP_CONFIGURABLE ),
 };
 
 static JSValue js_async_from_sync_iterator_unwrap(JSContext *ctx,
@@ -57378,8 +57791,8 @@ static JSValue js_async_from_sync_iterator_unwrap_func_create(JSContext *ctx,
 /* AsyncIteratorPrototype */
 
 static const JSCFunctionListEntry js_async_iterator_proto_funcs[] = {
-    JS_CFUNC_DEF("[Symbol.asyncIterator]", 0, js_iterator_proto_iterator ),
-    JS_CFUNC_DEF("[Symbol.asyncDispose]", 0, js_async_iterator_proto_dispose ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_asyncIterator], 0, js_iterator_proto_iterator ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_asyncDispose], 0, js_async_iterator_proto_dispose ),
 };
 
 /* AsyncFromSyncIteratorPrototype */
@@ -57548,24 +57961,24 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
 }
 
 static const JSCFunctionListEntry js_async_from_sync_iterator_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("next", 1, js_async_from_sync_iterator_next, GEN_MAGIC_NEXT ),
-    JS_CFUNC_MAGIC_DEF("return", 1, js_async_from_sync_iterator_next, GEN_MAGIC_RETURN ),
-    JS_CFUNC_MAGIC_DEF("throw", 1, js_async_from_sync_iterator_next, GEN_MAGIC_THROW ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_next], 1, js_async_from_sync_iterator_next, GEN_MAGIC_NEXT ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_return], 1, js_async_from_sync_iterator_next, GEN_MAGIC_RETURN ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_throw], 1, js_async_from_sync_iterator_next, GEN_MAGIC_THROW ),
 };
 
 /* AsyncGeneratorFunction */
 
 static const JSCFunctionListEntry js_async_generator_function_proto_funcs[] = {
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "AsyncGeneratorFunction", JS_PROP_CONFIGURABLE ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "AsyncGeneratorFunction", JS_PROP_CONFIGURABLE ),
 };
 
 /* AsyncGenerator prototype */
 
 static const JSCFunctionListEntry js_async_generator_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("next", 1, js_async_generator_next, GEN_MAGIC_NEXT ),
-    JS_CFUNC_MAGIC_DEF("return", 1, js_async_generator_next, GEN_MAGIC_RETURN ),
-    JS_CFUNC_MAGIC_DEF("throw", 1, js_async_generator_next, GEN_MAGIC_THROW ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "AsyncGenerator", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_next], 1, js_async_generator_next, GEN_MAGIC_NEXT ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_return], 1, js_async_generator_next, GEN_MAGIC_RETURN ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_throw], 1, js_async_generator_next, GEN_MAGIC_THROW ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "AsyncGenerator", JS_PROP_CONFIGURABLE ),
 };
 
 static JSClassShortDef const js_async_class_def[] = {
@@ -57952,25 +58365,25 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
 /* global object */
 
 static const JSCFunctionListEntry js_global_funcs[] = {
-    JS_CFUNC_DEF("parseInt", 2, js_parseInt ),
-    JS_CFUNC_DEF("parseFloat", 1, js_parseFloat ),
-    JS_CFUNC_DEF("isNaN", 1, js_global_isNaN ),
-    JS_CFUNC_DEF("isFinite", 1, js_global_isFinite ),
-    JS_CFUNC_DEF("queueMicrotask", 1, js_global_queueMicrotask ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_parseInt], 2, js_parseInt ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_parseFloat], 1, js_parseFloat ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isNaN], 1, js_global_isNaN ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isFinite], 1, js_global_isFinite ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_queueMicrotask], 1, js_global_queueMicrotask ),
 
-    JS_CFUNC_MAGIC_DEF("decodeURI", 1, js_global_decodeURI, 0 ),
-    JS_CFUNC_MAGIC_DEF("decodeURIComponent", 1, js_global_decodeURI, 1 ),
-    JS_CFUNC_MAGIC_DEF("encodeURI", 1, js_global_encodeURI, 0 ),
-    JS_CFUNC_MAGIC_DEF("encodeURIComponent", 1, js_global_encodeURI, 1 ),
-    JS_CFUNC_DEF("escape", 1, js_global_escape ),
-    JS_CFUNC_DEF("unescape", 1, js_global_unescape ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_decodeURI], 1, js_global_decodeURI, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_decodeURIComponent], 1, js_global_decodeURI, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_encodeURI], 1, js_global_encodeURI, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_encodeURIComponent], 1, js_global_encodeURI, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_escape], 1, js_global_escape ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_unescape], 1, js_global_unescape ),
     // workarounds for msvc & djgpp where NAN and INFINITY
     // are not compile-time expressions
-    JS_PROP_U2D_DEF("Infinity", 0x7FF0ull<<48, 0 ),
-    JS_PROP_U2D_DEF("NaN", 0x7FF8ull<<48, 0 ),
-    JS_PROP_UNDEFINED_DEF("undefined", 0 ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "global", JS_PROP_CONFIGURABLE ),
-    JS_CFUNC_DEF("eval", 1, js_global_eval ),
+    JS_PROP_U2D_DEF(&builtin[JS_ATOM_Infinity], 0x7FF0ull<<48, 0 ),
+    JS_PROP_U2D_DEF(&builtin[JS_ATOM_NaN], 0x7FF8ull<<48, 0 ),
+    JS_PROP_UNDEFINED_DEF(&builtin[JS_ATOM_undefined], 0 ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "global", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_eval], 1, js_global_eval ),
 };
 
 /* Date */
@@ -58114,7 +58527,8 @@ static double time_clip(double t) {
 
 /* The spec mandates the use of 'double' and it specifies the order
    of the operations */
-static double set_date_fields(JSContext *ctx, double fields[minimum_length(7)], int is_local) {
+static double set_date_fields(JSContext *ctx, double fields[minimum_length(7)],
+                              int is_local) {
     double y, m, dt, ym, mn, day, h, s, milli, time, tv;
     int yi, mi, i;
     int64_t days;
@@ -58353,11 +58767,11 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
     return js_new_string8_len(ctx, buf, pos);
 }
 
-/* OS dependent: return the UTC time in ms since 1970. */
-static int64_t date_now(JSRuntime *rt) {
-    if (rt->date_now_func)
-        return rt->date_now_func(rt->date_now_opaque);
-    return js__gettimeofday_us() / 1000;
+// Returns the current time in milliseconds since the Unix epoch.
+static int64_t date_now(JSContext *ctx) {
+    if (ctx->rt->date_now_func)
+        return ctx->rt->date_now_func(ctx->rt->date_now_opaque);
+    return floor_div_int64(js_realtime_ns(ctx->rt), 1000000);
 }
 
 static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
@@ -58374,7 +58788,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
     }
     n = argc;
     if (n == 0) {
-        val = date_now(ctx->rt);
+        val = date_now(ctx);
     } else if (n == 1) {
         JSValue v, dv;
         if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
@@ -58921,7 +59335,7 @@ static JSValue js_Date_now(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv)
 {
     // now()
-    return js_int64(date_now(ctx->rt));
+    return js_int64(date_now(ctx));
 }
 
 static JSValue js_date_Symbol_toPrimitive(JSContext *ctx, JSValueConst this_val,
@@ -59055,59 +59469,59 @@ done:
 }
 
 static const JSCFunctionListEntry js_date_funcs[] = {
-    JS_CFUNC_DEF("now", 0, js_Date_now ),
-    JS_CFUNC_DEF("parse", 1, js_Date_parse ),
-    JS_CFUNC_DEF("UTC", 7, js_Date_UTC ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_now], 0, js_Date_now ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_parse], 1, js_Date_parse ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_UTC], 7, js_Date_UTC ),
 };
 
 static const JSCFunctionListEntry js_date_proto_funcs[] = {
-    JS_CFUNC_DEF("valueOf", 0, js_date_getTime ),
-    JS_CFUNC_MAGIC_DEF("toString", 0, get_date_string, 0x13 ),
-    JS_CFUNC_DEF("[Symbol.toPrimitive]", 1, js_date_Symbol_toPrimitive ),
-    JS_CFUNC_MAGIC_DEF("toUTCString", 0, get_date_string, 0x03 ),
-    JS_ALIAS_DEF("toGMTString", "toUTCString" ),
-    JS_CFUNC_MAGIC_DEF("toISOString", 0, get_date_string, 0x23 ),
-    JS_CFUNC_MAGIC_DEF("toDateString", 0, get_date_string, 0x11 ),
-    JS_CFUNC_MAGIC_DEF("toTimeString", 0, get_date_string, 0x12 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleString", 0, get_date_string, 0x33 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleDateString", 0, get_date_string, 0x31 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleTimeString", 0, get_date_string, 0x32 ),
-    JS_CFUNC_DEF("getTimezoneOffset", 0, js_date_getTimezoneOffset ),
-    JS_CFUNC_DEF("getTime", 0, js_date_getTime ),
-    JS_CFUNC_MAGIC_DEF("getYear", 0, get_date_field, 0x101 ),
-    JS_CFUNC_MAGIC_DEF("getFullYear", 0, get_date_field, 0x01 ),
-    JS_CFUNC_MAGIC_DEF("getUTCFullYear", 0, get_date_field, 0x00 ),
-    JS_CFUNC_MAGIC_DEF("getMonth", 0, get_date_field, 0x11 ),
-    JS_CFUNC_MAGIC_DEF("getUTCMonth", 0, get_date_field, 0x10 ),
-    JS_CFUNC_MAGIC_DEF("getDate", 0, get_date_field, 0x21 ),
-    JS_CFUNC_MAGIC_DEF("getUTCDate", 0, get_date_field, 0x20 ),
-    JS_CFUNC_MAGIC_DEF("getHours", 0, get_date_field, 0x31 ),
-    JS_CFUNC_MAGIC_DEF("getUTCHours", 0, get_date_field, 0x30 ),
-    JS_CFUNC_MAGIC_DEF("getMinutes", 0, get_date_field, 0x41 ),
-    JS_CFUNC_MAGIC_DEF("getUTCMinutes", 0, get_date_field, 0x40 ),
-    JS_CFUNC_MAGIC_DEF("getSeconds", 0, get_date_field, 0x51 ),
-    JS_CFUNC_MAGIC_DEF("getUTCSeconds", 0, get_date_field, 0x50 ),
-    JS_CFUNC_MAGIC_DEF("getMilliseconds", 0, get_date_field, 0x61 ),
-    JS_CFUNC_MAGIC_DEF("getUTCMilliseconds", 0, get_date_field, 0x60 ),
-    JS_CFUNC_MAGIC_DEF("getDay", 0, get_date_field, 0x71 ),
-    JS_CFUNC_MAGIC_DEF("getUTCDay", 0, get_date_field, 0x70 ),
-    JS_CFUNC_DEF("setTime", 1, js_date_setTime ),
-    JS_CFUNC_MAGIC_DEF("setMilliseconds", 1, set_date_field, 0x671 ),
-    JS_CFUNC_MAGIC_DEF("setUTCMilliseconds", 1, set_date_field, 0x670 ),
-    JS_CFUNC_MAGIC_DEF("setSeconds", 2, set_date_field, 0x571 ),
-    JS_CFUNC_MAGIC_DEF("setUTCSeconds", 2, set_date_field, 0x570 ),
-    JS_CFUNC_MAGIC_DEF("setMinutes", 3, set_date_field, 0x471 ),
-    JS_CFUNC_MAGIC_DEF("setUTCMinutes", 3, set_date_field, 0x470 ),
-    JS_CFUNC_MAGIC_DEF("setHours", 4, set_date_field, 0x371 ),
-    JS_CFUNC_MAGIC_DEF("setUTCHours", 4, set_date_field, 0x370 ),
-    JS_CFUNC_MAGIC_DEF("setDate", 1, set_date_field, 0x231 ),
-    JS_CFUNC_MAGIC_DEF("setUTCDate", 1, set_date_field, 0x230 ),
-    JS_CFUNC_MAGIC_DEF("setMonth", 2, set_date_field, 0x131 ),
-    JS_CFUNC_MAGIC_DEF("setUTCMonth", 2, set_date_field, 0x130 ),
-    JS_CFUNC_DEF("setYear", 1, js_date_setYear ),
-    JS_CFUNC_MAGIC_DEF("setFullYear", 3, set_date_field, 0x031 ),
-    JS_CFUNC_MAGIC_DEF("setUTCFullYear", 3, set_date_field, 0x030 ),
-    JS_CFUNC_DEF("toJSON", 1, js_date_toJSON ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_date_getTime ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toString], 0, get_date_string, 0x13 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_Symbol_toPrimitive], 1, js_date_Symbol_toPrimitive ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toUTCString], 0, get_date_string, 0x03 ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_toGMTString], &builtin[JS_ATOM_toUTCString] ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toISOString], 0, get_date_string, 0x23 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toDateString], 0, get_date_string, 0x11 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toTimeString], 0, get_date_string, 0x12 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleString], 0, get_date_string, 0x33 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleDateString], 0, get_date_string, 0x31 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleTimeString], 0, get_date_string, 0x32 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_getTimezoneOffset], 0, js_date_getTimezoneOffset ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_getTime], 0, js_date_getTime ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getYear], 0, get_date_field, 0x101 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFullYear], 0, get_date_field, 0x01 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCFullYear], 0, get_date_field, 0x00 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getMonth], 0, get_date_field, 0x11 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCMonth], 0, get_date_field, 0x10 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getDate], 0, get_date_field, 0x21 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCDate], 0, get_date_field, 0x20 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getHours], 0, get_date_field, 0x31 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCHours], 0, get_date_field, 0x30 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getMinutes], 0, get_date_field, 0x41 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCMinutes], 0, get_date_field, 0x40 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getSeconds], 0, get_date_field, 0x51 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCSeconds], 0, get_date_field, 0x50 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getMilliseconds], 0, get_date_field, 0x61 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCMilliseconds], 0, get_date_field, 0x60 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getDay], 0, get_date_field, 0x71 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUTCDay], 0, get_date_field, 0x70 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_setTime], 1, js_date_setTime ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setMilliseconds], 1, set_date_field, 0x671 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCMilliseconds], 1, set_date_field, 0x670 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setSeconds], 2, set_date_field, 0x571 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCSeconds], 2, set_date_field, 0x570 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setMinutes], 3, set_date_field, 0x471 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCMinutes], 3, set_date_field, 0x470 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setHours], 4, set_date_field, 0x371 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCHours], 4, set_date_field, 0x370 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setDate], 1, set_date_field, 0x231 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCDate], 1, set_date_field, 0x230 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setMonth], 2, set_date_field, 0x131 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCMonth], 2, set_date_field, 0x130 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_setYear], 1, js_date_setYear ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setFullYear], 3, set_date_field, 0x031 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUTCFullYear], 3, set_date_field, 0x030 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toJSON], 1, js_date_toJSON ),
 };
 
 JSValue JS_NewDate(JSContext *ctx, double epoch_ms)
@@ -59363,14 +59777,14 @@ static JSValue js_bigint_asUintN(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_bigint_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("asUintN", 2, js_bigint_asUintN, 0 ),
-    JS_CFUNC_MAGIC_DEF("asIntN", 2, js_bigint_asUintN, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_asUintN], 2, js_bigint_asUintN, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_asIntN], 2, js_bigint_asUintN, 1 ),
 };
 
 static const JSCFunctionListEntry js_bigint_proto_funcs[] = {
-    JS_CFUNC_DEF("toString", 0, js_bigint_toString ),
-    JS_CFUNC_DEF("valueOf", 0, js_bigint_valueOf ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "BigInt", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toString], 0, js_bigint_toString ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_bigint_valueOf ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "BigInt", JS_PROP_CONFIGURABLE ),
 };
 
 int JS_AddIntrinsicBigInt(JSContext *ctx)
@@ -60046,8 +60460,8 @@ static JSValue js_array_buffer_isView(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_array_buffer_funcs[] = {
-    JS_CFUNC_DEF("isView", 1, js_array_buffer_isView ),
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isView], 1, js_array_buffer_isView ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static JSValue JS_ThrowTypeErrorDetachedArrayBuffer(JSContext *ctx)
@@ -60478,33 +60892,33 @@ static JSValue js_array_buffer_slice(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_array_buffer_proto_funcs[] = {
-    JS_CGETSET_MAGIC_DEF("byteLength", js_array_buffer_get_byteLength, NULL, JS_CLASS_ARRAY_BUFFER ),
-    JS_CGETSET_MAGIC_DEF("maxByteLength", js_array_buffer_get_maxByteLength, NULL, JS_CLASS_ARRAY_BUFFER ),
-    JS_CGETSET_MAGIC_DEF("resizable", js_array_buffer_get_resizable, NULL, JS_CLASS_ARRAY_BUFFER ),
-    JS_CGETSET_DEF("detached", js_array_buffer_get_detached, NULL ),
-    JS_CGETSET_DEF("immutable", js_array_buffer_get_immutable, NULL ),
-    JS_CFUNC_MAGIC_DEF("resize", 1, js_array_buffer_resize, JS_CLASS_ARRAY_BUFFER ),
-    JS_CFUNC_MAGIC_DEF("slice", 2, js_array_buffer_slice, JS_CLASS_ARRAY_BUFFER*2 + /*immutable*/0 ),
-    JS_CFUNC_MAGIC_DEF("sliceToImmutable", 2, js_array_buffer_slice, JS_CLASS_ARRAY_BUFFER*2 + /*immutable*/1 ),
-    JS_CFUNC_MAGIC_DEF("transfer", 0, js_array_buffer_transfer, JS_ARRAY_BUFFER_TRANSFER ),
-    JS_CFUNC_MAGIC_DEF("transferToImmutable", 0, js_array_buffer_transfer, JS_ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE ),
-    JS_CFUNC_MAGIC_DEF("transferToFixedLength", 0, js_array_buffer_transfer, JS_ARRAY_BUFFER_TRANSFER_TO_FIXED_LENGTH ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "ArrayBuffer", JS_PROP_CONFIGURABLE ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_byteLength], js_array_buffer_get_byteLength, NULL, JS_CLASS_ARRAY_BUFFER ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_maxByteLength], js_array_buffer_get_maxByteLength, NULL, JS_CLASS_ARRAY_BUFFER ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_resizable], js_array_buffer_get_resizable, NULL, JS_CLASS_ARRAY_BUFFER ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_detached], js_array_buffer_get_detached, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_immutable], js_array_buffer_get_immutable, NULL ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_resize], 1, js_array_buffer_resize, JS_CLASS_ARRAY_BUFFER ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_slice], 2, js_array_buffer_slice, JS_CLASS_ARRAY_BUFFER*2 + /*immutable*/0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sliceToImmutable], 2, js_array_buffer_slice, JS_CLASS_ARRAY_BUFFER*2 + /*immutable*/1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_transfer], 0, js_array_buffer_transfer, JS_ARRAY_BUFFER_TRANSFER ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_transferToImmutable], 0, js_array_buffer_transfer, JS_ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_transferToFixedLength], 0, js_array_buffer_transfer, JS_ARRAY_BUFFER_TRANSFER_TO_FIXED_LENGTH ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "ArrayBuffer", JS_PROP_CONFIGURABLE ),
 };
 
 /* SharedArrayBuffer */
 
 static const JSCFunctionListEntry js_shared_array_buffer_funcs[] = {
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static const JSCFunctionListEntry js_shared_array_buffer_proto_funcs[] = {
-    JS_CGETSET_MAGIC_DEF("byteLength", js_array_buffer_get_byteLength, NULL, JS_CLASS_SHARED_ARRAY_BUFFER ),
-    JS_CGETSET_MAGIC_DEF("maxByteLength", js_array_buffer_get_maxByteLength, NULL, JS_CLASS_SHARED_ARRAY_BUFFER ),
-    JS_CGETSET_MAGIC_DEF("growable", js_array_buffer_get_resizable, NULL, JS_CLASS_SHARED_ARRAY_BUFFER ),
-    JS_CFUNC_MAGIC_DEF("grow", 1, js_array_buffer_resize, JS_CLASS_SHARED_ARRAY_BUFFER ),
-    JS_CFUNC_MAGIC_DEF("slice", 2, js_array_buffer_slice, JS_CLASS_SHARED_ARRAY_BUFFER*2 + /*immutable*/0 ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "SharedArrayBuffer", JS_PROP_CONFIGURABLE ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_byteLength], js_array_buffer_get_byteLength, NULL, JS_CLASS_SHARED_ARRAY_BUFFER ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_maxByteLength], js_array_buffer_get_maxByteLength, NULL, JS_CLASS_SHARED_ARRAY_BUFFER ),
+    JS_CGETSET_MAGIC_DEF(&builtin[JS_ATOM_growable], js_array_buffer_get_resizable, NULL, JS_CLASS_SHARED_ARRAY_BUFFER ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_grow], 1, js_array_buffer_resize, JS_CLASS_SHARED_ARRAY_BUFFER ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_slice], 2, js_array_buffer_slice, JS_CLASS_SHARED_ARRAY_BUFFER*2 + /*immutable*/0 ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "SharedArrayBuffer", JS_PROP_CONFIGURABLE ),
 };
 
 static bool is_typed_array(JSClassID class_id)
@@ -62274,56 +62688,56 @@ static JSValue js_typed_array_toSorted(JSContext *ctx, JSValueConst this_val,
 }
 
 static const JSCFunctionListEntry js_typed_array_base_funcs[] = {
-    JS_CFUNC_DEF("from", 1, js_typed_array_from ),
-    JS_CFUNC_DEF("of", 0, js_typed_array_of ),
-    JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_from], 1, js_typed_array_from ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_of], 0, js_typed_array_of ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_species], js_get_this, NULL ),
 };
 
 static const JSCFunctionListEntry js_typed_array_base_proto_funcs[] = {
-    JS_CGETSET_DEF("length", js_typed_array_get_length, NULL ),
-    JS_CFUNC_DEF("at", 1, js_typed_array_at ),
-    JS_CFUNC_DEF("with", 2, js_typed_array_with ),
-    JS_CGETSET_DEF("buffer", js_typed_array_get_buffer, NULL ),
-    JS_CGETSET_DEF("byteLength", js_typed_array_get_byteLength, NULL ),
-    JS_CGETSET_DEF("byteOffset", js_typed_array_get_byteOffset, NULL ),
-    JS_CFUNC_DEF("set", 1, js_typed_array_set ),
-    JS_CFUNC_MAGIC_DEF("values", 0, js_create_typed_array_iterator, JS_ITERATOR_KIND_VALUE ),
-    JS_ALIAS_DEF("[Symbol.iterator]", "values" ),
-    JS_CFUNC_MAGIC_DEF("keys", 0, js_create_typed_array_iterator, JS_ITERATOR_KIND_KEY ),
-    JS_CFUNC_MAGIC_DEF("entries", 0, js_create_typed_array_iterator, JS_ITERATOR_KIND_KEY_AND_VALUE ),
-    JS_CGETSET_DEF("[Symbol.toStringTag]", js_typed_array_get_toStringTag, NULL ),
-    JS_CFUNC_DEF("copyWithin", 2, js_typed_array_copyWithin ),
-    JS_CFUNC_MAGIC_DEF("every", 1, js_array_every, special_every | special_TA ),
-    JS_CFUNC_MAGIC_DEF("some", 1, js_array_every, special_some | special_TA ),
-    JS_CFUNC_MAGIC_DEF("forEach", 1, js_array_every, special_forEach | special_TA ),
-    JS_CFUNC_MAGIC_DEF("map", 1, js_array_every, special_map | special_TA ),
-    JS_CFUNC_MAGIC_DEF("filter", 1, js_array_every, special_filter | special_TA ),
-    JS_CFUNC_MAGIC_DEF("reduce", 1, js_array_reduce, special_reduce | special_TA ),
-    JS_CFUNC_MAGIC_DEF("reduceRight", 1, js_array_reduce, special_reduceRight | special_TA ),
-    JS_CFUNC_DEF("fill", 1, js_typed_array_fill ),
-    JS_CFUNC_MAGIC_DEF("find", 1, js_typed_array_find, ArrayFind ),
-    JS_CFUNC_MAGIC_DEF("findIndex", 1, js_typed_array_find, ArrayFindIndex ),
-    JS_CFUNC_MAGIC_DEF("findLast", 1, js_typed_array_find, ArrayFindLast ),
-    JS_CFUNC_MAGIC_DEF("findLastIndex", 1, js_typed_array_find, ArrayFindLastIndex ),
-    JS_CFUNC_DEF("reverse", 0, js_typed_array_reverse ),
-    JS_CFUNC_DEF("toReversed", 0, js_typed_array_toReversed ),
-    JS_CFUNC_DEF("slice", 2, js_typed_array_slice ),
-    JS_CFUNC_DEF("subarray", 2, js_typed_array_subarray ),
-    JS_CFUNC_DEF("sort", 1, js_typed_array_sort ),
-    JS_CFUNC_DEF("toSorted", 1, js_typed_array_toSorted ),
-    JS_CFUNC_MAGIC_DEF("join", 1, js_typed_array_join, 0 ),
-    JS_CFUNC_MAGIC_DEF("toLocaleString", 0, js_typed_array_join, 1 ),
-    JS_CFUNC_MAGIC_DEF("indexOf", 1, js_typed_array_indexOf, special_indexOf ),
-    JS_CFUNC_MAGIC_DEF("lastIndexOf", 1, js_typed_array_indexOf, special_lastIndexOf ),
-    JS_CFUNC_MAGIC_DEF("includes", 1, js_typed_array_indexOf, special_includes ),
-    //JS_ALIAS_BASE_DEF("toString", "toString", 2 /* Array.prototype. */), @@@
+    JS_CGETSET_DEF(&builtin[JS_ATOM_length], js_typed_array_get_length, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_at], 1, js_typed_array_at ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_with], 2, js_typed_array_with ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_buffer], js_typed_array_get_buffer, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_byteLength], js_typed_array_get_byteLength, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_byteOffset], js_typed_array_get_byteOffset, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_set], 1, js_typed_array_set ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_values], 0, js_create_typed_array_iterator, JS_ITERATOR_KIND_VALUE ),
+    JS_ALIAS_DEF(&builtin[JS_ATOM_Symbol_iterator], &builtin[JS_ATOM_values] ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_keys], 0, js_create_typed_array_iterator, JS_ITERATOR_KIND_KEY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_entries], 0, js_create_typed_array_iterator, JS_ITERATOR_KIND_KEY_AND_VALUE ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_Symbol_toStringTag], js_typed_array_get_toStringTag, NULL ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_copyWithin], 2, js_typed_array_copyWithin ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_every], 1, js_array_every, special_every | special_TA ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_some], 1, js_array_every, special_some | special_TA ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_forEach], 1, js_array_every, special_forEach | special_TA ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_map], 1, js_array_every, special_map | special_TA ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_filter], 1, js_array_every, special_filter | special_TA ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_reduce], 1, js_array_reduce, special_reduce | special_TA ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_reduceRight], 1, js_array_reduce, special_reduceRight | special_TA ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fill], 1, js_typed_array_fill ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_find], 1, js_typed_array_find, ArrayFind ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_findIndex], 1, js_typed_array_find, ArrayFindIndex ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_findLast], 1, js_typed_array_find, ArrayFindLast ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_findLastIndex], 1, js_typed_array_find, ArrayFindLastIndex ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_reverse], 0, js_typed_array_reverse ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toReversed], 0, js_typed_array_toReversed ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_slice], 2, js_typed_array_slice ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_subarray], 2, js_typed_array_subarray ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_sort], 1, js_typed_array_sort ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toSorted], 1, js_typed_array_toSorted ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_join], 1, js_typed_array_join, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_toLocaleString], 0, js_typed_array_join, 1 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_indexOf], 1, js_typed_array_indexOf, special_indexOf ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_lastIndexOf], 1, js_typed_array_indexOf, special_lastIndexOf ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_includes], 1, js_typed_array_indexOf, special_includes ),
+    //JS_ALIAS_BASE_DEF(&builtin[JS_ATOM_toString], &builtin[JS_ATOM_toString], 2 /* Array.prototype. */), @@@
 };
 
 static const JSCFunctionListEntry js_typed_array_funcs[] = {
-    JS_PROP_INT32_DEF("BYTES_PER_ELEMENT", 1, 0),
-    JS_PROP_INT32_DEF("BYTES_PER_ELEMENT", 2, 0),
-    JS_PROP_INT32_DEF("BYTES_PER_ELEMENT", 4, 0),
-    JS_PROP_INT32_DEF("BYTES_PER_ELEMENT", 8, 0),
+    JS_PROP_INT32_DEF(&builtin[JS_ATOM_BYTES_PER_ELEMENT], 1, 0),
+    JS_PROP_INT32_DEF(&builtin[JS_ATOM_BYTES_PER_ELEMENT], 2, 0),
+    JS_PROP_INT32_DEF(&builtin[JS_ATOM_BYTES_PER_ELEMENT], 4, 0),
+    JS_PROP_INT32_DEF(&builtin[JS_ATOM_BYTES_PER_ELEMENT], 8, 0),
 };
 
 static JSValue js_typed_array_base_constructor(JSContext *ctx,
@@ -63006,32 +63420,32 @@ static JSValue js_dataview_setValue(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_dataview_proto_funcs[] = {
-    JS_CGETSET_DEF("buffer", js_dataview_get_buffer, NULL ),
-    JS_CGETSET_DEF("byteLength", js_dataview_get_byteLength, NULL ),
-    JS_CGETSET_DEF("byteOffset", js_dataview_get_byteOffset, NULL ),
-    JS_CFUNC_MAGIC_DEF("getInt8", 1, js_dataview_getValue, JS_CLASS_INT8_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getUint8", 1, js_dataview_getValue, JS_CLASS_UINT8_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getInt16", 1, js_dataview_getValue, JS_CLASS_INT16_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getUint16", 1, js_dataview_getValue, JS_CLASS_UINT16_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getInt32", 1, js_dataview_getValue, JS_CLASS_INT32_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getUint32", 1, js_dataview_getValue, JS_CLASS_UINT32_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getBigInt64", 1, js_dataview_getValue, JS_CLASS_BIG_INT64_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getBigUint64", 1, js_dataview_getValue, JS_CLASS_BIG_UINT64_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getFloat16", 1, js_dataview_getValue, JS_CLASS_FLOAT16_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getFloat32", 1, js_dataview_getValue, JS_CLASS_FLOAT32_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("getFloat64", 1, js_dataview_getValue, JS_CLASS_FLOAT64_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setInt8", 2, js_dataview_setValue, JS_CLASS_INT8_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setUint8", 2, js_dataview_setValue, JS_CLASS_UINT8_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setInt16", 2, js_dataview_setValue, JS_CLASS_INT16_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setUint16", 2, js_dataview_setValue, JS_CLASS_UINT16_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setInt32", 2, js_dataview_setValue, JS_CLASS_INT32_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setUint32", 2, js_dataview_setValue, JS_CLASS_UINT32_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setBigInt64", 2, js_dataview_setValue, JS_CLASS_BIG_INT64_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setBigUint64", 2, js_dataview_setValue, JS_CLASS_BIG_UINT64_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setFloat16", 2, js_dataview_setValue, JS_CLASS_FLOAT16_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setFloat32", 2, js_dataview_setValue, JS_CLASS_FLOAT32_ARRAY ),
-    JS_CFUNC_MAGIC_DEF("setFloat64", 2, js_dataview_setValue, JS_CLASS_FLOAT64_ARRAY ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "DataView", JS_PROP_CONFIGURABLE ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_buffer], js_dataview_get_buffer, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_byteLength], js_dataview_get_byteLength, NULL ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_byteOffset], js_dataview_get_byteOffset, NULL ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getInt8], 1, js_dataview_getValue, JS_CLASS_INT8_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUint8], 1, js_dataview_getValue, JS_CLASS_UINT8_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getInt16], 1, js_dataview_getValue, JS_CLASS_INT16_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUint16], 1, js_dataview_getValue, JS_CLASS_UINT16_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getInt32], 1, js_dataview_getValue, JS_CLASS_INT32_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getUint32], 1, js_dataview_getValue, JS_CLASS_UINT32_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getBigInt64], 1, js_dataview_getValue, JS_CLASS_BIG_INT64_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getBigUint64], 1, js_dataview_getValue, JS_CLASS_BIG_UINT64_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFloat16], 1, js_dataview_getValue, JS_CLASS_FLOAT16_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFloat32], 1, js_dataview_getValue, JS_CLASS_FLOAT32_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFloat64], 1, js_dataview_getValue, JS_CLASS_FLOAT64_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setInt8], 2, js_dataview_setValue, JS_CLASS_INT8_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUint8], 2, js_dataview_setValue, JS_CLASS_UINT8_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setInt16], 2, js_dataview_setValue, JS_CLASS_INT16_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUint16], 2, js_dataview_setValue, JS_CLASS_UINT16_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setInt32], 2, js_dataview_setValue, JS_CLASS_INT32_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setUint32], 2, js_dataview_setValue, JS_CLASS_UINT32_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setBigInt64], 2, js_dataview_setValue, JS_CLASS_BIG_INT64_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setBigUint64], 2, js_dataview_setValue, JS_CLASS_BIG_UINT64_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setFloat16], 2, js_dataview_setValue, JS_CLASS_FLOAT16_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setFloat32], 2, js_dataview_setValue, JS_CLASS_FLOAT32_ARRAY ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_setFloat64], 2, js_dataview_setValue, JS_CLASS_FLOAT64_ARRAY ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "DataView", JS_PROP_CONFIGURABLE ),
 };
 
 static JSValue js_new_uint8array(JSContext *ctx, JSValue buffer)
@@ -63543,24 +63957,24 @@ static JSValue js_atomics_notify(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_atomics_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("add", 3, js_atomics_op, ATOMICS_OP_ADD ),
-    JS_CFUNC_MAGIC_DEF("and", 3, js_atomics_op, ATOMICS_OP_AND ),
-    JS_CFUNC_MAGIC_DEF("or", 3, js_atomics_op, ATOMICS_OP_OR ),
-    JS_CFUNC_MAGIC_DEF("sub", 3, js_atomics_op, ATOMICS_OP_SUB ),
-    JS_CFUNC_MAGIC_DEF("xor", 3, js_atomics_op, ATOMICS_OP_XOR ),
-    JS_CFUNC_MAGIC_DEF("exchange", 3, js_atomics_op, ATOMICS_OP_EXCHANGE ),
-    JS_CFUNC_MAGIC_DEF("compareExchange", 4, js_atomics_op, ATOMICS_OP_COMPARE_EXCHANGE ),
-    JS_CFUNC_MAGIC_DEF("load", 2, js_atomics_op, ATOMICS_OP_LOAD ),
-    JS_CFUNC_DEF("store", 3, js_atomics_store ),
-    JS_CFUNC_DEF("isLockFree", 1, js_atomics_isLockFree ),
-    JS_CFUNC_DEF("pause", 0, js_atomics_pause ),
-    JS_CFUNC_DEF("wait", 4, js_atomics_wait ),
-    JS_CFUNC_DEF("notify", 3, js_atomics_notify ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Atomics", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_add], 3, js_atomics_op, ATOMICS_OP_ADD ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_and], 3, js_atomics_op, ATOMICS_OP_AND ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_or], 3, js_atomics_op, ATOMICS_OP_OR ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_sub], 3, js_atomics_op, ATOMICS_OP_SUB ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_xor], 3, js_atomics_op, ATOMICS_OP_XOR ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_exchange], 3, js_atomics_op, ATOMICS_OP_EXCHANGE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_compareExchange], 4, js_atomics_op, ATOMICS_OP_COMPARE_EXCHANGE ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_load], 2, js_atomics_op, ATOMICS_OP_LOAD ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_store], 3, js_atomics_store ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isLockFree], 1, js_atomics_isLockFree ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_pause], 0, js_atomics_pause ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_wait], 4, js_atomics_wait ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_notify], 3, js_atomics_notify ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Atomics", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSCFunctionListEntry js_atomics_obj[] = {
-    JS_OBJECT_DEF("Atomics", js_atomics_funcs, countof(js_atomics_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+    JS_OBJECT_DEF(&builtin[JS_ATOM_Atomics], js_atomics_funcs, countof(js_atomics_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
 };
 
 static void js__atomics_init(void) {
@@ -63679,15 +64093,18 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
 
 /* Performance */
 
-static double js__now_ms(void)
+static double ns_to_ms(int64_t ns)
 {
-    uint64_t ns = js__hrtime_ns();
     return (double)(ns / 1000000) + (double)(ns % 1000000) / 1e6;
 }
 
 static JSValue js_perf_now(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    return js_float64(js__now_ms() - ctx->time_origin);
+    uint64_t ns;
+
+    // unsigned arithmetic because the embedder's clock may wrap around
+    ns = (uint64_t)js_monotonic_ns(ctx->rt) - (uint64_t)ctx->monotonic_origin;
+    return js_float64(ns_to_ms((int64_t)ns));
 }
 
 static const JSCFunctionListEntry js_perf_proto_funcs[] = {
@@ -63696,12 +64113,14 @@ static const JSCFunctionListEntry js_perf_proto_funcs[] = {
 
 int JS_AddPerformance(JSContext *ctx)
 {
-    ctx->time_origin = js__now_ms();
+    // timeOrigin is wall clock time, now() is relative to it but monotonic
+    ctx->monotonic_origin = js_monotonic_ns(ctx->rt);
+    double time_origin = ns_to_ms(js_realtime_ns(ctx->rt));
 
     JSValue performance = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, performance, js_perf_proto_funcs, countof(js_perf_proto_funcs));
     JS_DefinePropertyValueStr(ctx, performance, "timeOrigin",
-                           js_float64(ctx->time_origin),
+                           js_float64(time_origin),
                            JS_PROP_ENUMERABLE);
     JS_DefinePropertyValueStr(ctx, ctx->global_obj, "performance",
                            js_dup(performance),
@@ -63809,8 +64228,8 @@ static JSValue js_weakref_deref(JSContext *ctx, JSValueConst this_val, int argc,
 }
 
 static const JSCFunctionListEntry js_weakref_proto_funcs[] = {
-    JS_CFUNC_DEF("deref", 0, js_weakref_deref ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "WeakRef", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_deref], 0, js_weakref_deref ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WeakRef", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSClassShortDef js_weakref_class_def[] = {
@@ -64000,9 +64419,9 @@ static JSValue js_finrec_unregister(JSContext *ctx, JSValueConst this_val, int a
 }
 
 static const JSCFunctionListEntry js_finrec_proto_funcs[] = {
-    JS_CFUNC_DEF("register", 2, js_finrec_register ),
-    JS_CFUNC_DEF("unregister", 1, js_finrec_unregister ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "FinalizationRegistry", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_register], 2, js_finrec_register ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_unregister], 1, js_finrec_unregister ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "FinalizationRegistry", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSClassShortDef js_finrec_class_def[] = {
@@ -64319,14 +64738,14 @@ static JSValue js_callsite_getnumber(JSContext *ctx, JSValueConst this_val, int 
 }
 
 static const JSCFunctionListEntry js_callsite_proto_funcs[] = {
-    JS_CFUNC_DEF("isNative", 0, js_callsite_isnative),
-    JS_CFUNC_DEF("isConstructor", 0, js_callsite_isconstructor),
-    JS_CFUNC_MAGIC_DEF("getFileName", 0, js_callsite_getfield, offsetof(JSCallSiteData, filename)),
-    JS_CFUNC_MAGIC_DEF("getFunction", 0, js_callsite_getfield, offsetof(JSCallSiteData, func)),
-    JS_CFUNC_MAGIC_DEF("getFunctionName", 0, js_callsite_getfield, offsetof(JSCallSiteData, func_name)),
-    JS_CFUNC_MAGIC_DEF("getColumnNumber", 0, js_callsite_getnumber, offsetof(JSCallSiteData, col_num)),
-    JS_CFUNC_MAGIC_DEF("getLineNumber", 0, js_callsite_getnumber, offsetof(JSCallSiteData, line_num)),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "CallSite", JS_PROP_CONFIGURABLE ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isNative], 0, js_callsite_isnative),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isConstructor], 0, js_callsite_isconstructor),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFileName], 0, js_callsite_getfield, offsetof(JSCallSiteData, filename)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFunction], 0, js_callsite_getfield, offsetof(JSCallSiteData, func)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFunctionName], 0, js_callsite_getfield, offsetof(JSCallSiteData, func_name)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getColumnNumber], 0, js_callsite_getnumber, offsetof(JSCallSiteData, col_num)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getLineNumber], 0, js_callsite_getnumber, offsetof(JSCallSiteData, line_num)),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "CallSite", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSClassShortDef js_callsite_class_def[] = {
@@ -64504,7 +64923,7 @@ static const JSCFunctionListEntry js_domexception_proto_funcs[] = {
         offsetof(JSDOMExceptionData, message), JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE ),
     JS_CGETSET_DEF2("code", js_domexception_get_code, NULL,
         JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE ),
-    JS_PROP_STRING_DEF("[Symbol.toStringTag]", "DOMException", JS_PROP_CONFIGURABLE ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "DOMException", JS_PROP_CONFIGURABLE ),
 };
 
 static const JSClassShortDef js_domexception_class_def[] = {
@@ -64862,8 +65281,8 @@ fail:
 }
 
 static const JSCFunctionListEntry js_base64_funcs[] = {
-    JS_CFUNC_DEF("btoa", 1, js_btoa),
-    JS_CFUNC_DEF("atob", 1, js_atob),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_btoa], 1, js_btoa),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_atob], 1, js_atob),
 };
 
 
@@ -65521,15 +65940,15 @@ static JSValue js_uint8array_set_from_hex(JSContext *ctx,
 }
 
 static const JSCFunctionListEntry js_uint8array_proto_funcs[] = {
-    JS_CFUNC_DEF("toBase64", 0, js_uint8array_to_base64),
-    JS_CFUNC_DEF("toHex", 0, js_uint8array_to_hex),
-    JS_CFUNC_DEF("setFromBase64", 1, js_uint8array_set_from_base64),
-    JS_CFUNC_DEF("setFromHex", 1, js_uint8array_set_from_hex),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toBase64], 0, js_uint8array_to_base64),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_toHex], 0, js_uint8array_to_hex),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_setFromBase64], 1, js_uint8array_set_from_base64),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_setFromHex], 1, js_uint8array_set_from_hex),
 };
 
 static const JSCFunctionListEntry js_uint8array_funcs[] = {
-    JS_CFUNC_DEF("fromBase64", 1, js_uint8array_from_base64),
-    JS_CFUNC_DEF("fromHex", 1, js_uint8array_from_hex),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fromBase64], 1, js_uint8array_from_base64),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_fromHex], 1, js_uint8array_from_hex),
 };
 
 static int js_uint8array_funcs_init(JSContext *ctx)

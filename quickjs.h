@@ -484,6 +484,14 @@ typedef struct JSMallocFunctions {
 // be unpredictable unless reproducible runs are wanted.
 typedef int JSRandomBytesFunc(void *opaque, uint8_t *buf, size_t len);
 
+// Returns the current time in nanoseconds.
+typedef int64_t JSClockFunc(void *opaque);
+
+// Returns the difference in minutes between UTC and local time at |time|,
+// in milliseconds since the Unix epoch. Positive west of UTC, like
+// Date.prototype.getTimezoneOffset(): UTC+2 is -120.
+typedef int JSTimezoneOffsetFunc(void *opaque, int64_t time);
+
 #define JS_RUNTIME_OPTIONS_VERSION 1
 
 typedef struct JSRuntimeOptions {
@@ -492,6 +500,10 @@ typedef struct JSRuntimeOptions {
     void *malloc_opaque;
     JSRandomBytesFunc *random_bytes;            // NULL == OS entropy source
     void *random_opaque;
+    JSClockFunc *realtime_clock;                // ns since Unix epoch; NULL == OS clock
+    JSClockFunc *monotonic_clock;               // ns, any origin; NULL == OS clock
+    JSTimezoneOffsetFunc *timezone_offset;      // NULL == OS time zone
+    void *clock_opaque;                         // passed to the three above
     // can add new fields in ABI-compatible manner by incrementing JS_RUNTIME_OPTIONS_VERSION
 } JSRuntimeOptions;
 
@@ -1221,6 +1233,43 @@ typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
                                            bool is_handled, void *opaque);
 JS_EXTERN void JS_SetHostPromiseRejectionTracker(JSRuntime *rt, JSHostPromiseRejectionTracker *cb, void *opaque);
 
+// Hooks for eval(), Function(), AsyncFunction(), GeneratorFunction() and
+// AsyncGeneratorFunction(), as described in the TC39 dynamic code brand
+// checks proposal. They are not called for JS_Eval() and other C APIs.
+typedef enum JSCompileType {
+    JS_COMPILE_DIRECT_EVAL,
+    JS_COMPILE_INDIRECT_EVAL,
+    JS_COMPILE_FUNCTION,
+} JSCompileType;
+
+typedef struct JSCompileInfo {
+    JSCompileType type;
+    JSValueConst code_string;    // source text that is about to be compiled
+    JSValueConst body_string;    // same as code_string for eval
+    JSValueConst body_arg;       // value passed to eval or last argument
+    int param_count;             // always zero for eval
+    JSValueConst *param_strings; // parameters, as strings
+    JSValueConst *param_args;    // parameters, as passed
+} JSCompileInfo;
+
+typedef struct JSDynamicCodeHooks {
+    // Called when eval() or a Function constructor gets an object.
+    // Return a string with the code to compile, JS_UNDEFINED to
+    // treat |obj| like a non-code value, or JS_EXCEPTION.
+    // May be NULL.
+    JSValue (*get_code_for_eval)(JSContext *ctx, JSValueConst obj,
+                                 void *opaque);
+    // Called before a string is compiled. Return 0 to allow it,
+    // or -1 with a pending exception to refuse it. May be NULL.
+    int (*ensure_can_compile)(JSContext *ctx, const JSCompileInfo *info,
+                              void *opaque);
+} JSDynamicCodeHooks;
+
+// |hooks| is copied, NULL removes the hooks
+JS_EXTERN void JS_SetDynamicCodeHooks(JSRuntime *rt,
+                                      const JSDynamicCodeHooks *hooks,
+                                      void *opaque);
+
 /* Consulted before a string is compiled into code from JS: `eval` (direct and
    indirect) and the `Function` constructor, the surfaces reached through
    JS_EvalObject(). Return != 0 to allow. Returning 0 refuses, and the callback
@@ -1368,7 +1417,7 @@ JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst o
                                    int flags, JSSABTab *psab_tab);
 
 #define JS_READ_OBJ_BYTECODE  (1 << 0) /* allow function/module */
-#define JS_READ_OBJ_ROM_DATA  (0)      /* avoid duplicating 'buf' data (obsolete, broken by ICs) */
+#define JS_READ_OBJ_ROM_DATA  (1 << 1) /* run bytecode from 'buf' if possible, keep it alive */
 #define JS_READ_OBJ_SAB       (1 << 2) /* allow SharedArrayBuffer */
 #define JS_READ_OBJ_REFERENCE (1 << 3) /* allow object references */
 // IMPORTANT: don't pass untrusted input to JS_ReadObject or JS_ReadObject2

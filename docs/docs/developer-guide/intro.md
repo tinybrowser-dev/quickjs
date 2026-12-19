@@ -64,6 +64,77 @@ version. Moreover, no security check is done before its
 execution. Hence the bytecode should not be loaded from untrusted
 sources.
 
+To keep bytecode in ROM or flash, pass `JS_READ_OBJ_BYTECODE |
+JS_READ_OBJ_ROM_DATA` to `JS_ReadObject()`. The functions then run
+their bytecode from the buffer instead of from a copy, so the buffer
+must stay valid until the runtime is freed. This works only when the
+atoms in the buffer get the same ids as when it was written, which in
+practice means reading it into a new runtime before anything else
+creates atoms. Otherwise the bytecode is copied, as without the flag.
+
+## Dynamic code
+
+`JS_SetDynamicCodeHooks()` lets the embedder control how JavaScript
+code compiles other code with `eval()`, `Function()`,
+`AsyncFunction()`, `GeneratorFunction()` and `AsyncGeneratorFunction()`.
+It implements the host hooks from the TC39 [dynamic code brand checks]
+proposal. The hooks are not called for `JS_Eval()` and other C APIs.
+
+- `get_code_for_eval` is called when one of these functions gets an
+  object. It returns the code to compile as a string, or `JS_UNDEFINED`
+  if the object has no code. `eval()` then returns the object as-is,
+  and the function constructors convert it to a string.
+
+- `ensure_can_compile` is called before the source text is compiled.
+  It gets a `JSCompileInfo` with the source text, the type of
+  compilation and the original arguments. It returns 0 to allow it,
+  or throws an exception and returns -1 to refuse it.
+
+Together with private symbols from `JS_NewPrivateSymbol()`, which
+JavaScript code cannot see, this is enough to implement something like
+[Trusted Types]: mark trusted objects with a private symbol that holds
+their code, return that code from `get_code_for_eval`, and have
+`ensure_can_compile` refuse source text that did not come from a
+trusted object:
+
+```c
+static JSValue get_code_for_eval(JSContext *ctx, JSValueConst obj,
+                                 void *opaque)
+{
+    JSValue *brand = opaque;
+    // JS_UNDEFINED when obj is not trusted
+    return JS_GetPropertyValue(ctx, obj, JS_DupValue(ctx, *brand));
+}
+
+static int ensure_can_compile(JSContext *ctx, const JSCompileInfo *info,
+                              void *opaque)
+{
+    JSValue *brand = opaque;
+    JSAtom atom = JS_ValueToAtom(ctx, *brand);
+    int i, ok = JS_IsObject(info->body_arg) &&
+                JS_HasProperty(ctx, info->body_arg, atom) > 0;
+    for (i = 0; ok && i < info->param_count; i++)
+        ok = JS_IsObject(info->param_args[i]) &&
+             JS_HasProperty(ctx, info->param_args[i], atom) > 0;
+    JS_FreeAtom(ctx, atom);
+    if (ok)
+        return 0;
+    JS_ThrowTypeError(ctx, "untrusted code");
+    return -1;
+}
+
+static const JSDynamicCodeHooks hooks = {
+    .get_code_for_eval = get_code_for_eval,
+    .ensure_can_compile = ensure_can_compile,
+};
+
+// brand is a symbol from JS_NewPrivateSymbol()
+JS_SetDynamicCodeHooks(rt, &hooks, &brand);
+```
+
+[dynamic code brand checks]: https://github.com/tc39/proposal-dynamic-code-brand-checks
+[Trusted Types]: https://w3c.github.io/trusted-types/dist/spec/
+
 ## JS Classes
 
 C opaque data can be attached to a JavaScript object. The type of the
@@ -106,6 +177,35 @@ from the operating system. `JS_NewRuntime3()` takes a `JSRuntimeOptions`
 with a `random_bytes` callback to supply them from elsewhere, for
 example to make runs reproducible. Creating a runtime or a context
 fails when no random bytes can be obtained.
+
+## Time
+
+`Date` and `performance` read the operating system's clocks and time
+zone. Platforms without a real-time clock, such as FreeRTOS on a
+microcontroller, can supply them through `JSRuntimeOptions` instead:
+
+- `realtime_clock` returns the current time in nanoseconds since the
+  Unix epoch. It is used by `Date.now()`, `new Date()`, `Date()` and
+  `performance.timeOrigin`.
+- `monotonic_clock` returns the current time in nanoseconds from any
+  starting point. Only the difference between two readings matters.
+  It is used by `performance.now()` and must not go backwards, so it
+  should not follow the real-time clock when that is adjusted.
+- `timezone_offset` returns the difference in minutes between UTC and
+  local time at a given time, in milliseconds since the Unix epoch,
+  with the sign of `Date.prototype.getTimezoneOffset()`: UTC+2 is
+  `-120`. Results beyond a day either way are clamped.
+
+The callbacks get `clock_opaque` as their first argument. A callback
+left `NULL` falls back to the operating system. They run on the thread
+that runs the runtime.
+
+Build with `QJS_DISABLE_OS_CLOCK` (CMake option of the same name, meson
+option `os_clock=false`) to drop the fallbacks, for platforms where
+`gettimeofday()`, `clock_gettime()` or `localtime_r()` don't link.
+Without a callback, the clocks then read zero and local time is UTC.
+`Atomics.wait()` still uses the operating system's clock in builds
+with threads.
 
 The maximum system stack size can be set with `JS_SetMaxStackSize()`.
 

@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 #include "quickjs.h"
 #include "quickjs-libc.h"
 #include "cutils.h"
@@ -465,6 +468,131 @@ static void module_serde(void)
     // JS_EvalFunction() took ownership of |mod|
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
+}
+
+// The names of built-in functions and properties are pre-declared atoms,
+// so their atom ids do not depend on which intrinsics are added.
+static void new_context_creates_no_atoms(void)
+{
+    JSMemoryUsage before, after;
+    JSRuntime *rt = new_runtime();
+    JS_ComputeMemoryUsage(rt, &before);
+    JSContext *ctx = JS_NewContext(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(before.atom_count == after.atom_count);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static int64_t func_code_size(JSRuntime *rt)
+{
+    JSMemoryUsage mu;
+
+    JS_ComputeMemoryUsage(rt, &mu);
+    return mu.js_func_code_size;
+}
+
+static JSValue read_rom(JSRuntime *rt, const uint8_t *buf, size_t len,
+                        const char *atom, int64_t *code_size)
+{
+    JSContext *ctx = JS_NewContext(rt);
+    // keep |atom| alive, a freed atom's slot is reused by the next one
+    JSAtom extra = atom ? JS_NewAtom(ctx, atom) : JS_ATOM_NULL;
+    int64_t before = func_code_size(rt);
+    JSValue obj = JS_ReadObject(ctx, buf, len,
+                                JS_READ_OBJ_BYTECODE|JS_READ_OBJ_ROM_DATA);
+    if (JS_IsException(obj)) {
+        JS_FreeAtom(ctx, extra);
+        JS_FreeContext(ctx);
+        return obj;
+    }
+    *code_size = func_code_size(rt) - before;
+    JSValue ret = JS_EvalFunction(ctx, obj);
+    JS_FreeAtom(ctx, extra);
+    JS_FreeContext(ctx);
+    return ret;
+}
+
+// JS_READ_OBJ_ROM_DATA executes the bytecode from the input buffer when
+// the atoms in the buffer do not need relocating, and copies it otherwise.
+static void read_obj_rom_data(void)
+{
+    static const char code[] =
+        "function f(o) { return o.foo + o.bar }"
+        "f({foo: 1, bar: 41})";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue obj = JS_Eval(ctx, code, strlen(code), "rom.js",
+                          JS_EVAL_TYPE_GLOBAL|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(obj));
+    size_t len = 0;
+    uint8_t *tmp = JS_WriteObject(ctx, &len, obj, JS_WRITE_OBJ_BYTECODE);
+    assert(tmp);
+    JS_FreeValue(ctx, obj);
+    uint8_t *buf;
+    size_t size = len;
+#if defined(__unix__) || defined(__APPLE__)
+    // page-align |size| so the buffer can be made read-only
+    size = (size + 65535) & ~(size_t)65535;
+    buf = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS,
+               -1, 0);
+    assert(buf != MAP_FAILED);
+#else
+    buf = malloc(size);
+    assert(buf);
+#endif
+    memcpy(buf, tmp, len);
+    js_free(ctx, tmp);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#if defined(__unix__) || defined(__APPLE__)
+    assert(0 == mprotect(buf, size, PROT_READ));
+#endif
+    // atoms map onto themselves in a fresh runtime, bytecode is not copied
+    int64_t code_size = -1;
+    rt = new_runtime();
+    JSValue ret = read_rom(rt, buf, len, NULL, &code_size);
+    assert(0 == code_size);
+    assert(JS_IsNumber(ret));
+    assert(42 == JS_VALUE_GET_INT(ret));
+    JS_FreeRuntime(rt);
+    // an unrelated atom shifts the atom indexes, bytecode is copied
+    rt = new_runtime();
+    ret = read_rom(rt, buf, len, "unrelated", &code_size);
+    assert(0 < code_size);
+    assert(JS_IsNumber(ret));
+    assert(42 == JS_VALUE_GET_INT(ret));
+    JS_FreeRuntime(rt);
+    // an out of range atom index in the bytecode is rejected
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    obj = JS_ReadObject(ctx, buf, len,
+                        JS_READ_OBJ_BYTECODE|JS_READ_OBJ_ROM_DATA);
+    assert(!JS_IsException(obj));
+    JSAtom atom = JS_NewAtom(ctx, "foo"); // same index as in |buf|
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, obj);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#if defined(__unix__) || defined(__APPLE__)
+    assert(0 == mprotect(buf, size, PROT_READ|PROT_WRITE));
+#endif
+    size_t i;
+    for (i = 0; i + 4 <= len; i++)
+        if (get_u32(&buf[i]) == atom)
+            break;
+    assert(i + 4 <= len);
+    put_u32(&buf[i], 0xFFFFFF);
+    put_u32(&buf[1], UINT32_MAX); // skip checksum
+    rt = new_runtime();
+    ret = read_rom(rt, buf, len, NULL, &code_size);
+    assert(JS_IsException(ret));
+    JS_FreeRuntime(rt);
+#if defined(__unix__) || defined(__APPLE__)
+    munmap(buf, size);
+#else
+    free(buf);
+#endif
 }
 
 struct rejection_counts {
@@ -2264,6 +2392,215 @@ void private_symbols(void)
     JS_FreeRuntime(rt);
 }
 
+// https://github.com/quickjs-ng/quickjs/issues/1724
+// Trusted Types style eval() lockdown: an object is trusted when it has
+// a private symbol only C code can see, whose value is the code.
+struct dynamic_code_state {
+    JSValue brand;
+    int get_calls;
+    int compile_calls;
+    bool throw_in_get;
+    bool fail_silently;
+    JSCompileType type;
+    int param_count;
+    char code_string[128];
+    char body_string[64];
+};
+
+static JSValue dynamic_code_trusted(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv, int magic,
+                                    JSValueConst *func_data)
+{
+    JSValue obj = JS_NewObject(ctx);
+    assert(!JS_IsException(obj));
+    assert(true == JS_SetPropertyValue(ctx, obj, JS_DupValue(ctx, func_data[0]),
+                                       JS_DupValue(ctx, argv[0]), 0));
+    return obj;
+}
+
+static JSValue dynamic_code_get(JSContext *ctx, JSValueConst obj, void *opaque)
+{
+    struct dynamic_code_state *s = opaque;
+
+    s->get_calls++;
+    if (s->throw_in_get)
+        return JS_ThrowRangeError(ctx, "from get_code_for_eval");
+    // JS_UNDEFINED when the brand is absent, meaning "no code"
+    return JS_GetPropertyValue(ctx, obj, JS_DupValue(ctx, s->brand));
+}
+
+static bool dynamic_code_is_trusted(JSContext *ctx,
+                                    struct dynamic_code_state *s,
+                                    JSValueConst val)
+{
+    if (!JS_IsObject(val))
+        return false;
+    JSAtom atom = JS_ValueToAtom(ctx, s->brand);
+    int ret = JS_HasProperty(ctx, val, atom);
+    JS_FreeAtom(ctx, atom);
+    assert(ret >= 0);
+    return ret;
+}
+
+static void dynamic_code_copy(JSContext *ctx, char *buf, size_t size,
+                              JSValueConst val)
+{
+    const char *str = JS_ToCString(ctx, val);
+    assert(str);
+    snprintf(buf, size, "%s", str);
+    JS_FreeCString(ctx, str);
+}
+
+static int dynamic_code_check(JSContext *ctx, const JSCompileInfo *info,
+                              void *opaque)
+{
+    struct dynamic_code_state *s = opaque;
+    int i;
+
+    s->compile_calls++;
+    s->type = info->type;
+    s->param_count = info->param_count;
+    dynamic_code_copy(ctx, s->code_string, sizeof(s->code_string),
+                      info->code_string);
+    dynamic_code_copy(ctx, s->body_string, sizeof(s->body_string),
+                      info->body_string);
+    if (info->type != JS_COMPILE_FUNCTION) {
+        assert(0 == info->param_count);
+        assert(JS_IsSameValue(ctx, info->code_string, info->body_string));
+    }
+    for (i = 0; i < info->param_count; i++)
+        assert(JS_IsString(info->param_strings[i]));
+    if (s->fail_silently)
+        return -1;
+    for (i = 0; i < info->param_count; i++)
+        if (!dynamic_code_is_trusted(ctx, s, info->param_args[i]))
+            goto untrusted;
+    if (dynamic_code_is_trusted(ctx, s, info->body_arg))
+        return 0;
+untrusted:
+    JS_ThrowTypeError(ctx, "untrusted code");
+    return -1;
+}
+
+static void dynamic_code_expect(JSContext *ctx, const char *code,
+                                int64_t expected)
+{
+    JSValue ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    int64_t val = -1;
+    assert(0 == JS_ToInt64(ctx, &val, ret));
+    assert(expected == val);
+    JS_FreeValue(ctx, ret);
+}
+
+static void dynamic_code_expect_throw(JSContext *ctx, const char *code,
+                                      const char *name)
+{
+    JSValue ret = eval(ctx, code);
+    assert(JS_IsException(ret));
+    JSValue exc = JS_GetException(ctx);
+    JSValue val = JS_GetPropertyStr(ctx, exc, "name");
+    const char *str = JS_ToCString(ctx, val);
+    assert(str);
+    assert(!strcmp(str, name));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, exc);
+}
+
+static void dynamic_code_hooks(void)
+{
+    static const JSDynamicCodeHooks hooks = {
+        .get_code_for_eval = dynamic_code_get,
+        .ensure_can_compile = dynamic_code_check,
+    };
+    struct dynamic_code_state s = {0};
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    s.brand = JS_NewPrivateSymbol(ctx, "trusted");
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fun = JS_NewCFunctionData(ctx, dynamic_code_trusted, 1, 0, 1,
+                                      (JSValueConst *)&s.brand);
+    assert(true == JS_SetPropertyStr(ctx, global, "trusted", fun));
+    JS_FreeValue(ctx, global);
+    // JS_Eval is not subject to the hooks
+    JS_SetDynamicCodeHooks(rt, &hooks, &s);
+    // the brand is invisible to JS
+    dynamic_code_expect(ctx, "Reflect.ownKeys(trusted('1')).length", 0);
+    // direct eval
+    dynamic_code_expect_throw(ctx, "eval('1+1')", "TypeError");
+    assert(JS_COMPILE_DIRECT_EVAL == s.type);
+    assert(!strcmp(s.code_string, "1+1"));
+    dynamic_code_expect(ctx, "eval(trusted('2+2'))", 4);
+    assert(JS_COMPILE_DIRECT_EVAL == s.type);
+    assert(!strcmp(s.code_string, "2+2"));
+    dynamic_code_expect(ctx, "(function() { let x = 5; return eval(trusted('x')) })()", 5);
+    dynamic_code_expect(ctx, "eval.apply(null, [trusted('6')])", 6);
+    assert(JS_COMPILE_INDIRECT_EVAL == s.type);
+    // indirect eval
+    dynamic_code_expect_throw(ctx, "(0, eval)('1+1')", "TypeError");
+    assert(JS_COMPILE_INDIRECT_EVAL == s.type);
+    dynamic_code_expect(ctx, "(0, eval)(trusted('3+4'))", 7);
+    assert(JS_COMPILE_INDIRECT_EVAL == s.type);
+    // non-code values are returned as-is, without a compile check
+    s.compile_calls = 0;
+    s.get_calls = 0;
+    dynamic_code_expect(ctx, "eval(8)", 8);
+    dynamic_code_expect(ctx, "let o = {}; +(eval(o) === o)", 1);
+    dynamic_code_expect(ctx, "let p = {[Symbol('trusted')]: '1'}; +(eval(p) === p)", 1);
+    assert(0 == s.compile_calls);
+    assert(2 == s.get_calls);
+    // function constructors
+    dynamic_code_expect_throw(ctx, "Function('return 1')", "TypeError");
+    assert(JS_COMPILE_FUNCTION == s.type);
+    assert(0 == s.param_count);
+    assert(!strcmp(s.body_string, "return 1"));
+    dynamic_code_expect_throw(ctx, "new Function()", "TypeError");
+    assert(0 == s.param_count);
+    assert(!strcmp(s.body_string, ""));
+    assert(!strcmp(s.code_string, "function anonymous(\n) {\n\n}"));
+    dynamic_code_expect_throw(ctx, "Function('a', trusted('return a'))", "TypeError");
+    assert(1 == s.param_count);
+    dynamic_code_expect(ctx, "Function(trusted('a'), trusted('b'), trusted('return a+b'))(40, 2)", 42);
+    assert(JS_COMPILE_FUNCTION == s.type);
+    assert(2 == s.param_count);
+    assert(!strcmp(s.code_string, "function anonymous(a,b\n) {\nreturn a+b\n}"));
+    assert(!strcmp(s.body_string, "return a+b"));
+    dynamic_code_expect(ctx, "Object.getPrototypeOf(function*(){}).constructor(trusted('yield 9'))().next().value", 9);
+    assert(!strcmp(s.code_string, "function* anonymous(\n) {\nyield 9\n}"));
+    dynamic_code_expect(ctx, "+(Object.getPrototypeOf(async function(){}).constructor(trusted('')) instanceof Function)", 1);
+    assert(!strcmp(s.code_string, "async function anonymous(\n) {\n\n}"));
+    dynamic_code_expect(ctx, "+(Object.getPrototypeOf(async function*(){}).constructor(trusted('')) instanceof Function)", 1);
+    assert(!strcmp(s.code_string, "async function* anonymous(\n) {\n\n}"));
+    // untrusted objects are converted with ToString before the check
+    dynamic_code_expect(ctx,
+                        "globalThis.n = 0;"
+                        "try { Function({toString() { n++; return 'x' }}, '') } catch {}"
+                        "n", 1);
+    // hook errors
+    s.throw_in_get = true;
+    dynamic_code_expect_throw(ctx, "eval(trusted('1'))", "RangeError");
+    dynamic_code_expect_throw(ctx, "Function(trusted('1'))", "RangeError");
+    s.throw_in_get = false;
+    s.fail_silently = true;
+    dynamic_code_expect_throw(ctx, "eval(trusted('1'))", "EvalError");
+    dynamic_code_expect_throw(ctx, "Function(trusted('1'))", "EvalError");
+    s.fail_silently = false;
+    // only get_code_for_eval
+    JS_SetDynamicCodeHooks(rt, &(JSDynamicCodeHooks){
+        .get_code_for_eval = dynamic_code_get,
+    }, &s);
+    dynamic_code_expect(ctx, "eval(trusted('10')) + eval('1')", 11);
+    // no hooks
+    JS_SetDynamicCodeHooks(rt, NULL, NULL);
+    dynamic_code_expect(ctx, "eval('1+1')", 2);
+    dynamic_code_expect(ctx, "let t = trusted('1'); +(eval(t) === t)", 1);
+    dynamic_code_expect(ctx, "Function('return 12')()", 12);
+    JS_FreeValue(ctx, s.brand);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 // https://github.com/quickjs-ng/quickjs/issues/1181
 // JS_NewContext() must fail cleanly, not crash or leak, whichever of its
 // allocations runs out of memory.
@@ -2930,6 +3267,121 @@ static void random_bytes(void)
     }
 }
 
+struct clock_state {
+    int64_t realtime;
+    int64_t monotonic;
+    int timezone_offset;
+    int64_t timezone_time; // argument of the last timezone_offset call
+};
+
+static int64_t realtime_clock(void *opaque)
+{
+    struct clock_state *state = opaque;
+    return state->realtime;
+}
+
+static int64_t monotonic_clock(void *opaque)
+{
+    struct clock_state *state = opaque;
+    return state->monotonic;
+}
+
+static int timezone_offset(void *opaque, int64_t time)
+{
+    struct clock_state *state = opaque;
+
+    state->timezone_time = time;
+    return state->timezone_offset;
+}
+
+static void assert_js(JSContext *ctx, const char *code)
+{
+    JSValue ret;
+
+    ret = eval(ctx, code);
+    if (!JS_IsBool(ret))
+        assert(0 < JS_ToBool(ctx, ret));
+}
+
+static void embedder_clocks(void)
+{
+    struct clock_state state;
+    JSRuntimeOptions options;
+    JSContext *ctx;
+    JSRuntime *rt;
+
+    // the operating system is the default source
+    {
+        rt = new_runtime();
+        assert(rt);
+        ctx = JS_NewContext(rt);
+        assert(ctx);
+#ifdef QJS_DISABLE_OS_CLOCK
+        assert_js(ctx, "Date.now() === 0");
+        assert_js(ctx, "performance.timeOrigin === 0");
+        assert_js(ctx, "performance.now() === 0");
+        assert_js(ctx, "new Date().getTimezoneOffset() === 0");
+#else
+        assert_js(ctx, "Date.now() > Date.UTC(2020, 0, 1)");
+        // timeOrigin is wall clock time, not time since boot
+        assert_js(ctx, "Math.abs(Date.now() - performance.timeOrigin) < 60e3");
+        assert_js(ctx, "performance.now() >= 0");
+#endif
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    // the embedder's callbacks replace it
+    {
+        memset(&state, 0, sizeof(state));
+        state.realtime = 1700000000123456789; // 2023-11-14T22:13:20.123Z
+        state.monotonic = 5000000000;
+        state.timezone_offset = -120;         // UTC+2
+        memset(&options, 0, sizeof(options));
+        options.version = JS_RUNTIME_OPTIONS_VERSION;
+        options.realtime_clock = realtime_clock;
+        options.monotonic_clock = monotonic_clock;
+        options.timezone_offset = timezone_offset;
+        options.clock_opaque = &state;
+        rt = JS_NewRuntime3(&options);
+        assert(rt);
+        JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
+        ctx = JS_NewContext(rt);
+        assert(ctx);
+        assert_js(ctx, "Date.now() === 1700000000123");
+        assert_js(ctx, "new Date().getTime() === 1700000000123");
+        assert_js(ctx, "new Date().getTimezoneOffset() === -120");
+        assert(1700000000123 == state.timezone_time);
+        assert_js(ctx, "Date() === 'Wed Nov 15 2023 00:13:20 GMT+0200'");
+        assert_js(ctx, "new Date(2023, 10, 15).getTime() === Date.UTC(2023, 10, 14, 22)");
+        assert_js(ctx, "performance.timeOrigin === 1700000000123.456789");
+        assert_js(ctx, "performance.now() === 0");
+        // the clocks are read every time
+        state.realtime += 1000000000;
+        state.monotonic += 1500000;
+        assert_js(ctx, "Date.now() === 1700000001123");
+        assert_js(ctx, "performance.now() === 1.5");
+        assert_js(ctx, "performance.timeOrigin === 1700000000123.456789");
+        // times before 1970 round down
+        state.realtime = -1;
+        assert_js(ctx, "Date.now() === -1");
+        // out of range offsets are clamped to a day
+        state.timezone_offset = 100000;
+        assert_js(ctx, "new Date(0).getTimezoneOffset() === 24 * 60");
+        assert(0 == state.timezone_time);
+        state.timezone_offset = -100000;
+        assert_js(ctx, "new Date(0).getTimezoneOffset() === -24 * 60");
+        JS_FreeContext(ctx);
+        // the monotonic clock may wrap around
+        state.monotonic = INT64_MAX;
+        ctx = JS_NewContext(rt);
+        assert(ctx);
+        state.monotonic = INT64_MIN + 999999;
+        assert_js(ctx, "performance.now() === 1");
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static int fill_random_bytes(void *opaque, uint8_t *buf, size_t len)
 {
     memset(buf, *(uint8_t *)opaque, len);
@@ -3030,6 +3482,7 @@ int main(void)
     new_typed_array();
     std_eval_interrupt_handler();
     private_symbols();
+    dynamic_code_hooks();
     new_context_low_memory();
     json_stringify_oom();
     exotic_hooks();
@@ -3038,5 +3491,8 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+    new_context_creates_no_atoms();
+    read_obj_rom_data();
+    embedder_clocks();
     return 0;
 }
