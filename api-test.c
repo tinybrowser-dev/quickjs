@@ -3267,6 +3267,40 @@ static void random_bytes(void)
     }
 }
 
+static void reseed_random(void)
+{
+    JSContext *ctx1, *ctx2;
+    JSRuntime *rt;
+    double a1, a2, b1, b2;
+
+    rt = JS_NewRuntime();
+    assert(rt);
+    JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
+    ctx1 = JS_NewContext(rt);
+    ctx2 = JS_NewContext(rt);
+    // the same seed gives the same sequence in each context
+    JS_ReseedRandom(rt, 42);
+    a1 = math_random(ctx1);
+    a2 = math_random(ctx2);
+    JS_ReseedRandom(rt, 42);
+    assert(a1 == math_random(ctx1));
+    assert(a2 == math_random(ctx2));
+    // and each context its own sequence
+    assert(a1 != a2);
+    // another seed gives another sequence
+    JS_ReseedRandom(rt, 43);
+    b1 = math_random(ctx1);
+    b2 = math_random(ctx2);
+    assert(b1 != a1);
+    assert(b2 != a2);
+    // the seed zero still gives a usable state
+    JS_ReseedRandom(rt, 0);
+    assert(math_random(ctx1) != math_random(ctx1));
+    JS_FreeContext(ctx2);
+    JS_FreeContext(ctx1);
+    JS_FreeRuntime(rt);
+}
+
 struct clock_state {
     int64_t realtime;
     int64_t monotonic;
@@ -3490,6 +3524,7 @@ int main(void)
     wyhash_vectors();
     string_hash_8_and_16_bits();
     random_bytes();
+    reseed_random();
     regexp_class_strings_bytecode();
     new_context_creates_no_atoms();
     read_obj_rom_data();

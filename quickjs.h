@@ -1291,6 +1291,10 @@ JS_EXTERN void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffsetHandle
    (<https://tc39.es/ecma262/#sec-date.now>) */
 typedef int64_t JSDateNowFunc(void *opaque);
 JS_EXTERN void JS_SetDateNowFunc(JSRuntime *rt, JSDateNowFunc *func, void *opaque);
+/* replace the Math.random() state of every context of the runtime, in creation
+   order, with states derived from seed
+   (<https://tc39.es/ecma262/#sec-math.random>) */
+JS_EXTERN void JS_ReseedRandom(JSRuntime *rt, uint64_t seed);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
 /* set the [IsHTMLDDA] internal slot */

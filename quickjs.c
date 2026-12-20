@@ -2681,6 +2681,25 @@ void JS_SetDateNowFunc(JSRuntime *rt, JSDateNowFunc *func, void *opaque)
     rt->date_now_opaque = opaque;
 }
 
+void JS_ReseedRandom(JSRuntime *rt, uint64_t seed)
+{
+    struct list_head *el;
+    JSContext *ctx;
+    uint64_t z;
+
+    /* splitmix64 gives each context, in creation order, its own state */
+    list_for_each(el, &rt->context_list) {
+        ctx = list_entry(el, JSContext, link);
+        seed += 0x9E3779B97F4A7C15;
+        z = seed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+        z ^= z >> 31;
+        /* the state must be non zero */
+        ctx->random_state = z ? z : 1;
+    }
+}
+
 void JS_SetCanCompileStringsHandler(JSRuntime *rt, JSCanCompileStringsHandler *cb, void *opaque)
 {
     rt->can_compile_strings_handler = cb;
