@@ -988,6 +988,9 @@ function test_regexp()
     }
     assert(ex?.message, "invalid character in class in regular expression");
 
+    // the class restrictions of the 'v' flag do not apply outside a class
+    assert(new RegExp("^a-b/c::d,,e$", "v").test("a-b/c::d,,e"));
+
     eval("/[\\-]/");
     eval("/[\\-]/u");
 
