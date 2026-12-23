@@ -1276,6 +1276,20 @@ function test_proxy_iter()
     assert(a[1], "y");
 }
 
+function test_proxy_accessor_descriptor()
+{
+    const get = () => 42;
+    const p = new Proxy({}, {
+        getOwnPropertyDescriptor() {
+            return {configurable: true, get};
+        },
+    });
+    const desc = Object.getOwnPropertyDescriptor(p, "x");
+    assert(desc.get, get);
+    assert(desc.set, undefined);
+    assert(Object.keys(desc).join(), "get,set,enumerable,configurable");
+}
+
 function test_proxy_own_keys_huge_length()
 {
     for (const length of [0x20000000, 0x40000000, 0xfffffffe, 0xffffffff]) {
@@ -1410,6 +1424,7 @@ test_set();
 test_weak_set();
 test_generator();
 test_proxy_iter();
+test_proxy_accessor_descriptor();
 test_proxy_own_keys_huge_length();
 test_proxy_is_array();
 test_finalization_registry();
