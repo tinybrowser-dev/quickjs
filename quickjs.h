@@ -1415,6 +1415,12 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
+/* The host state of the running job, undefined outside of a job. A job runs with
+   the state that was current when it was enqueued, and a promise reaction with the
+   state that was current when it was added. JS_SetJobState takes ownership of
+   'state'. */
+JS_EXTERN void JS_SetJobState(JSContext *ctx, JSValue state);
+JS_EXTERN JSValue JS_GetJobState(JSContext *ctx);
 
 /* Structure to retrieve (de)serialized SharedArrayBuffer objects. */
 typedef struct JSSABTab {

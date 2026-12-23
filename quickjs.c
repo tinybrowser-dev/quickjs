@@ -414,6 +414,7 @@ struct JSRuntime {
     void *can_compile_strings_opaque;
 
     struct list_head job_list; /* list of JSJobEntry.link */
+    JSValue job_state; /* the host state that new jobs inherit */
 
     bool module_normalize_has_attr;
     union {
@@ -1101,6 +1102,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    JSValue state;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -1271,6 +1273,7 @@ typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
     JSValue resolving_funcs[2];
     JSValue handler;
+    JSValue job_state;
 } JSPromiseReactionData;
 
 enum {
@@ -2433,6 +2436,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->string_list);
 #endif
     init_list_head(&rt->job_list);
+    rt->job_state = JS_UNDEFINED;
 
     rt->random_bytes = random_bytes;
     rt->random_opaque = random_opaque;
@@ -2725,8 +2729,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                          int argc, JSValueConst *argv, JSValueConst state)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2739,12 +2743,31 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         return -1;
     e->ctx = ctx;
     e->job_func = job_func;
+    e->state = js_dup(state);
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, job_func, argc, argv, ctx->rt->job_state);
+}
+
+void JS_SetJobState(JSContext *ctx, JSValue state)
+{
+    JSValue old = ctx->rt->job_state;
+    ctx->rt->job_state = state;
+    JS_FreeValue(ctx, old);
+}
+
+JSValue JS_GetJobState(JSContext *ctx)
+{
+    return js_dup(ctx->rt->job_state);
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2778,7 +2801,9 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
+    JS_SetJobState(ctx, e->state);
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    JS_SetJobState(ctx, JS_UNDEFINED);
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -2883,9 +2908,11 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
+    JS_FreeValueRT(rt, rt->job_state);
 
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        JS_FreeValueRT(rt, e->state);
         for(i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
         js_free_rt(rt, e);
@@ -56803,6 +56830,7 @@ static void promise_reaction_data_free(JSRuntime *rt,
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
+    JS_FreeValueRT(rt, rd->job_state);
     js_free_rt(rt, rd);
 }
 
@@ -56917,7 +56945,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->job_state);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -57126,6 +57154,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
             JS_MarkValue(rt, rd->handler, mark_func);
+            JS_MarkValue(rt, rd->job_state, mark_func);
         }
     }
     JS_MarkValue(rt, s->promise_result, mark_func);
@@ -57721,6 +57750,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         rd->handler = js_dup(handler);
+        rd->job_state = js_dup(ctx->rt->job_state);
         rd_array[i] = rd;
     }
 
@@ -64674,7 +64704,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                 JSValueConst args[2];
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
-                JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
+                js_enqueue_job(fre->ctx, js_finrec_job, 2, args, JS_UNDEFINED);
             }
             js_finrec_free(rt, fre);
             break;
