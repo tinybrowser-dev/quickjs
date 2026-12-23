@@ -559,6 +559,7 @@ typedef enum {
     JS_AUTOINIT_ID_PROP,
     JS_AUTOINIT_ID_BYTECODE,
     JS_AUTOINIT_ID_DEFERRED,
+    JS_AUTOINIT_ID_DEFERRED_RUNNING,
 } JSAutoInitIDEnum;
 
 /* JSContext is at least 8 byte aligned, which leaves room for the id */
@@ -7102,6 +7103,12 @@ static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
     return pr->u.init.realm_and_id & JS_AUTOINIT_ID_MASK;
 }
 
+static void js_autoinit_set_id(JSProperty *pr, JSAutoInitIDEnum id)
+{
+    pr->u.init.realm_and_id =
+        (pr->u.init.realm_and_id & ~(uintptr_t)JS_AUTOINIT_ID_MASK) | id;
+}
+
 static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
 {
     JS_FreeContext(js_autoinit_get_realm(pr));
@@ -9576,32 +9583,47 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
     js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
 };
 
+static int js_deferred_property_clear(JSContext *ctx, JSObject *p,
+                                      JSProperty *pr, JSShapeProperty *prs)
+{
+    if (js_shape_prepare_update(ctx, p, &prs))
+        return -1;
+    js_autoinit_free(ctx->rt, pr);
+    prs->flags &= ~JS_PROP_TMASK;
+    pr->u.value = JS_UNDEFINED;
+    return 0;
+}
+
 /* The host defines the property itself, so 'pr' and the shape may both be stale
-   when it returns. If it did not define the property, or if it is defining it
-   right now, the property becomes undefined and the caller can go on. */
+   when it returns. Defining the property finds it here first, so while the host
+   runs, the property becomes undefined and the host's definition replaces it. It
+   also becomes undefined if the host did not define it. */
 static int js_deferred_property_init(JSContext *ctx, JSObject *p, JSAtom prop,
-                                     JSProperty *pr)
+                                     JSProperty *pr, JSShapeProperty *prs)
 {
     JSRuntime *rt = ctx->rt;
-    JSContext *realm = JS_DupContext(js_autoinit_get_realm(pr));
-    JSValue obj = js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
-    uint32_t key = (uintptr_t)pr->u.init.opaque;
-    JSShapeProperty *prs;
+    JSContext *realm;
+    JSValue obj;
+    uint32_t key;
     int ret;
 
+    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_DEFERRED_RUNNING)
+        return js_deferred_property_clear(ctx, p, pr, prs);
+
+    realm = JS_DupContext(js_autoinit_get_realm(pr));
+    obj = js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
+    key = (uintptr_t)pr->u.init.opaque;
+    js_autoinit_set_id(pr, JS_AUTOINIT_ID_DEFERRED_RUNNING);
     ret = rt->deferred_property(realm, obj, prop, key,
                                 rt->deferred_property_opaque);
-    if (ret >= 0) {
+    prs = find_own_property(&pr, p, prop);
+    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+        if (ret < 0)
+            js_autoinit_set_id(pr, JS_AUTOINIT_ID_DEFERRED);
+        else
+            ret = js_deferred_property_clear(ctx, p, pr, prs);
+    } else if (ret > 0) {
         ret = 0;
-        prs = find_own_property(&pr, p, prop);
-        if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
-            ret = js_shape_prepare_update(ctx, p, &prs);
-            if (!ret) {
-                js_autoinit_free(rt, pr);
-                prs->flags &= ~JS_PROP_TMASK;
-                pr->u.value = JS_UNDEFINED;
-            }
-        }
     }
     JS_FreeValue(ctx, obj);
     JS_FreeContext(realm);
@@ -9616,8 +9638,8 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     JSContext *realm;
     JSAutoInitFunc *func;
 
-    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_DEFERRED)
-        return js_deferred_property_init(ctx, p, prop, pr);
+    if (js_autoinit_get_id(pr) >= JS_AUTOINIT_ID_DEFERRED)
+        return js_deferred_property_init(ctx, p, prop, pr, prs);
     if (js_shape_prepare_update(ctx, p, &prs))
         return -1;
 
