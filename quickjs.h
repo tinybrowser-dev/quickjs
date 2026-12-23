@@ -1117,6 +1117,19 @@ JS_EXTERN int JS_DefinePropertyValueStr(JSContext *ctx, JSValueConst this_obj,
 JS_EXTERN int JS_DefinePropertyGetSet(JSContext *ctx, JSValueConst this_obj,
                                       JSAtom prop, JSValue getter, JSValue setter,
                                       int flags);
+/* Define an own property that the host defines when something first reads,
+   writes, redefines or deletes it. Until then it looks like a configurable data
+   property, and testing or enumerating it does not define it. 'key' identifies
+   the property to the host. Throws a TypeError if the property exists. */
+JS_EXTERN int JS_DefineDeferredProperty(JSContext *ctx, JSValueConst this_obj,
+                                        JSAtom prop, uint32_t key, bool enumerable);
+/* Defines the deferred property 'prop' of 'this_obj' with JS_DefineProperty().
+   'ctx' is the realm that deferred it. Return < 0 if an exception was thrown;
+   the property then stays deferred and its next use calls the host again. */
+typedef int JSDeferredPropertyFunc(JSContext *ctx, JSValueConst this_obj,
+                                   JSAtom prop, uint32_t key, void *opaque);
+JS_EXTERN void JS_SetDeferredPropertyFunc(JSRuntime *rt, JSDeferredPropertyFunc *func,
+                                          void *opaque);
 /* Only supported for custom classes, returns 0 on success < 0 otherwise. */
 JS_EXTERN int JS_SetOpaque(JSValueConst obj, void *opaque);
 JS_EXTERN void *JS_GetOpaque(JSValueConst obj, JSClassID class_id);

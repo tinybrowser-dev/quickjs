@@ -429,6 +429,8 @@ struct JSRuntime {
     void *module_loader_opaque;
     JSDynamicImportFunc *dynamic_import;
     void *dynamic_import_opaque;
+    JSDeferredPropertyFunc *deferred_property;
+    void *deferred_property_opaque;
     /* timestamp for internal use in module evaluation */
     int64_t module_async_evaluation_next_timestamp;
 
@@ -556,7 +558,11 @@ typedef enum {
     JS_AUTOINIT_ID_MODULE_NS,
     JS_AUTOINIT_ID_PROP,
     JS_AUTOINIT_ID_BYTECODE,
+    JS_AUTOINIT_ID_DEFERRED,
 } JSAutoInitIDEnum;
+
+/* JSContext is at least 8 byte aligned, which leaves room for the id */
+#define JS_AUTOINIT_ID_MASK 7
 
 enum {
     JS_BUILTIN_ARRAY_FROMASYNC = 1,
@@ -1110,7 +1116,7 @@ typedef struct JSProperty {
             /* in order to use only 2 pointers, we compress the realm
                and the init function pointer */
             uintptr_t realm_and_id; /* realm and init_id (JS_AUTOINIT_ID_x)
-                                       in the 2 low bits */
+                                       in the 3 low bits */
             void *opaque;
         } init;
     } u;
@@ -7088,12 +7094,12 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
 
 static JSContext *js_autoinit_get_realm(JSProperty *pr)
 {
-    return (JSContext *)(pr->u.init.realm_and_id & ~3);
+    return (JSContext *)(pr->u.init.realm_and_id & ~(uintptr_t)JS_AUTOINIT_ID_MASK);
 }
 
 static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
 {
-    return pr->u.init.realm_and_id & 3;
+    return pr->u.init.realm_and_id & JS_AUTOINIT_ID_MASK;
 }
 
 static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
@@ -9570,6 +9576,38 @@ static JSAutoInitFunc *const js_autoinit_func_table[] = {
     js_bytecode_autoinit, /* JS_AUTOINIT_ID_BYTECODE */
 };
 
+/* The host defines the property itself, so 'pr' and the shape may both be stale
+   when it returns. If it did not define the property, or if it is defining it
+   right now, the property becomes undefined and the caller can go on. */
+static int js_deferred_property_init(JSContext *ctx, JSObject *p, JSAtom prop,
+                                     JSProperty *pr)
+{
+    JSRuntime *rt = ctx->rt;
+    JSContext *realm = JS_DupContext(js_autoinit_get_realm(pr));
+    JSValue obj = js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
+    uint32_t key = (uintptr_t)pr->u.init.opaque;
+    JSShapeProperty *prs;
+    int ret;
+
+    ret = rt->deferred_property(realm, obj, prop, key,
+                                rt->deferred_property_opaque);
+    if (ret >= 0) {
+        ret = 0;
+        prs = find_own_property(&pr, p, prop);
+        if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+            ret = js_shape_prepare_update(ctx, p, &prs);
+            if (!ret) {
+                js_autoinit_free(rt, pr);
+                prs->flags &= ~JS_PROP_TMASK;
+                pr->u.value = JS_UNDEFINED;
+            }
+        }
+    }
+    JS_FreeValue(ctx, obj);
+    JS_FreeContext(realm);
+    return ret;
+}
+
 /* warning: 'prs' is reallocated after it */
 static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
                                JSProperty *pr, JSShapeProperty *prs)
@@ -9578,6 +9616,8 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     JSContext *realm;
     JSAutoInitFunc *func;
 
+    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_DEFERRED)
+        return js_deferred_property_init(ctx, p, prop, pr);
     if (js_shape_prepare_update(ctx, p, &prs))
         return -1;
 
@@ -9676,7 +9716,9 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                     /* Instantiate property and retry */
                     if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
                         return JS_EXCEPTION;
-                    continue;
+                    /* a deferred property can run code that frees 'p' */
+                    return JS_GetPropertyInternal(ctx, obj, prop, this_obj,
+                                                  throw_ref_error);
                 }
             } else {
                 return js_dup(pr->u.value);
@@ -10759,6 +10801,14 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
             /* found ! */
             if (!(pr->flags & JS_PROP_CONFIGURABLE))
                 return false;
+            if ((pr->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT &&
+                js_autoinit_get_id(&p->prop[h - 1]) == JS_AUTOINIT_ID_DEFERRED) {
+                /* otherwise the host could define the property again when it
+                   defines another one */
+                if (JS_AutoInitProperty(ctx, p, atom, &p->prop[h - 1], pr))
+                    return -1;
+                goto redo;
+            }
             /* realloc the shape if needed */
             if (lpr)
                 lpr_idx = lpr - get_shape_prop(sh);
@@ -11239,9 +11289,13 @@ retry:
             if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
                 return call_setter(ctx, pr->u.getset.setter, this_obj, val, flags);
             } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
-                /* Instantiate property and retry (potentially useless) */
+                /* Instantiate property and retry (potentially useless).
+                   A deferred property can run code that frees 'p1'. */
+                JSValue obj1 = js_dup(JS_MKPTR(JS_TAG_OBJECT, p1));
+                JS_FreeValue(ctx, *held_prototype);
+                *held_prototype = obj1;
                 if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))
-                    return -1;
+                    goto fail;
                 goto retry2;
             } else if (!(prs->flags & JS_PROP_WRITABLE)) {
                 goto read_only_prop;
@@ -12052,11 +12106,39 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
     if (unlikely(!pr))
         return -1;
     pr->u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx);
-    assert((pr->u.init.realm_and_id & 3) == 0);
-    assert(id <= 3);
+    assert((pr->u.init.realm_and_id & JS_AUTOINIT_ID_MASK) == 0);
+    assert(id <= JS_AUTOINIT_ID_MASK);
     pr->u.init.realm_and_id |= id;
     pr->u.init.opaque = opaque;
     return true;
+}
+
+int JS_DefineDeferredProperty(JSContext *ctx, JSValueConst this_obj, JSAtom prop,
+                              uint32_t key, bool enumerable)
+{
+    if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT) {
+        JS_ThrowTypeErrorNotAnObject(ctx);
+        return -1;
+    }
+    if (!ctx->rt->deferred_property) {
+        JS_ThrowTypeError(ctx, "the host does not define deferred properties");
+        return -1;
+    }
+    if (find_own_property1(JS_VALUE_GET_OBJ(this_obj), prop)) {
+        JS_ThrowTypeErrorAtom(ctx, "property '%s' already exists", prop);
+        return -1;
+    }
+    return JS_DefineAutoInitProperty(ctx, this_obj, prop, JS_AUTOINIT_ID_DEFERRED,
+                                     (void *)(uintptr_t)key,
+                                     JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE |
+                                     (enumerable ? JS_PROP_ENUMERABLE : 0));
+}
+
+void JS_SetDeferredPropertyFunc(JSRuntime *rt, JSDeferredPropertyFunc *func,
+                                void *opaque)
+{
+    rt->deferred_property = func;
+    rt->deferred_property_opaque = opaque;
 }
 
 /* Like JS_DefinePropertyValue but borrows val (does not free it) */
