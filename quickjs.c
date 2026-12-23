@@ -9597,7 +9597,9 @@ static int js_deferred_property_clear(JSContext *ctx, JSObject *p,
 /* The host defines the property itself, so 'pr' and the shape may both be stale
    when it returns. Defining the property finds it here first, so while the host
    runs, the property becomes undefined and the host's definition replaces it. It
-   also becomes undefined if the host did not define it. */
+   also becomes undefined if the host did not define it. If the host deleted the
+   property and deferred it again, it stays deferred and the caller's retry defines
+   it. */
 static int js_deferred_property_init(JSContext *ctx, JSObject *p, JSAtom prop,
                                      JSProperty *pr, JSShapeProperty *prs)
 {
@@ -9617,7 +9619,8 @@ static int js_deferred_property_init(JSContext *ctx, JSObject *p, JSAtom prop,
     ret = rt->deferred_property(realm, obj, prop, key,
                                 rt->deferred_property_opaque);
     prs = find_own_property(&pr, p, prop);
-    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT &&
+        js_autoinit_get_id(pr) == JS_AUTOINIT_ID_DEFERRED_RUNNING) {
         if (ret < 0)
             js_autoinit_set_id(pr, JS_AUTOINIT_ID_DEFERRED);
         else
