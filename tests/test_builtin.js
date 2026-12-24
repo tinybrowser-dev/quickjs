@@ -940,6 +940,33 @@ function test_date()
     assert(a.getTime(), NaN);
 }
 
+function test_regexp_split()
+{
+    var exec, calls;
+    assert("a1b22c".split(/\d/), ["a", "b", "", "c"]);
+    assert("a1b22c".split(/(\d)|x/, 3), ["a", "1", "b"]);
+    assert("ab".split(/(?:)/), ["a", "b"]);
+    assert("ab".split(/$/), ["ab"]);
+    assert("ab".split(/a*/), ["", "b"]);
+    assert("\u{1f600}a".split(/(?:)/u), ["\u{1f600}", "a"]);
+    assert("".split(/a/), [""]);
+    assert("".split(/a*/), []);
+
+    /* a replaced exec sees the sticky splitter of the spec */
+    exec = RegExp.prototype.exec;
+    calls = [];
+    RegExp.prototype.exec = function(s) {
+        calls.push(this.flags + this.lastIndex);
+        return exec.call(this, s);
+    };
+    try {
+        assert("1,2".split(/,/), ["1", "2"]);
+    } finally {
+        RegExp.prototype.exec = exec;
+    }
+    assert(calls, ["y0", "y1", "y2"]);
+}
+
 function test_regexp()
 {
     var a, str;
@@ -1417,6 +1444,7 @@ test_typed_array();
 test_json();
 test_date();
 test_regexp();
+test_regexp_split();
 test_symbol();
 test_map();
 test_weak_map();

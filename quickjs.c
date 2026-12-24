@@ -51873,7 +51873,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
     JSValue str, ctor, splitter, A, flags, z, sub;
     JSString *strp;
     uint32_t lim, size, p, q;
-    int unicodeMatching;
+    int unicodeMatching, isSearch;
     int64_t lengthA, e, numberOfCaptures, i;
 
     if (!JS_IsObject(rx))
@@ -51896,8 +51896,20 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
     strp = JS_VALUE_GET_STRING(flags);
     unicodeMatching = string_indexof_char(strp, 'u', 0) >= 0 ||
                       string_indexof_char(strp, 'v', 0) >= 0;
+    isSearch = false;
     if (string_indexof_char(strp, 'y', 0) < 0) {
-        flags = JS_ConcatString3(ctx, "", flags, "y");
+        /* A sticky splitter runs the regexp at every index. A global one
+           finds the next match in a single run, and nothing can observe the
+           difference while the splitter uses the built-in exec. */
+        if (!JS_IsObject(argv[1]) && js_same_value(ctx, ctor, ctx->regexp_ctor)) {
+            isSearch = js_is_standard_regexp(ctx, ctx->class_proto[JS_CLASS_REGEXP]);
+            if (isSearch < 0)
+                goto exception;
+        }
+        if (!isSearch)
+            flags = JS_ConcatString3(ctx, "", flags, "y");
+        else if (string_indexof_char(strp, 'g', 0) < 0)
+            flags = JS_ConcatString3(ctx, "", flags, "g");
         if (JS_IsException(flags))
             goto exception;
     }
@@ -51937,8 +51949,16 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
         if (JS_IsException(z))
             goto exception;
         if (JS_IsNull(z)) {
+            if (isSearch)
+                break;
             q = string_advance_index(strp, q, unicodeMatching);
         } else {
+            if (isSearch) {
+                if (JS_ToUint32Free(ctx, &q, JS_GetProperty(ctx, z, JS_ATOM_index)))
+                    goto exception;
+                if (q >= size)
+                    break;
+            }
             if (JS_ToLengthFree(ctx, &e, JS_GetProperty(ctx, splitter, JS_ATOM_lastIndex)))
                 goto exception;
             if (e > size)
