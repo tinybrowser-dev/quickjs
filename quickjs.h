@@ -1476,6 +1476,14 @@ typedef struct JSStackFrameLocation {
    JS_FreeAtom(). */
 JS_EXTERN int JS_GetStackFrameLocation(JSContext *ctx, int n_stack_levels,
                                        JSStackFrameLocation *location);
+
+/* The number of frames of the running JS stack. */
+JS_EXTERN int JS_GetStackDepth(JSContext *ctx);
+
+/* The realm of the script function that runs in the frame `n_stack_levels`
+   above the innermost one, borrowed from that function. NULL when the frame
+   runs no bytecode or there is no such frame. */
+JS_EXTERN JSContext *JS_GetStackFrameRealm(JSContext *ctx, int n_stack_levels);
 /* only exported for os.Worker() */
 /* don't call this recursively */
 JS_EXTERN JSValue JS_LoadModule(JSContext *ctx, const char *basename,

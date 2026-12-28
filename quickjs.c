@@ -32570,6 +32570,32 @@ int JS_GetStackFrameLocation(JSContext *ctx, int n_stack_levels,
     return 1;
 }
 
+int JS_GetStackDepth(JSContext *ctx)
+{
+    JSStackFrame *sf;
+    int depth = 0;
+
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame)
+        depth++;
+    return depth;
+}
+
+JSContext *JS_GetStackFrameRealm(JSContext *ctx, int n_stack_levels)
+{
+    JSStackFrame *sf;
+    JSObject *p;
+
+    sf = ctx->rt->current_stack_frame;
+    while (sf && n_stack_levels-- > 0)
+        sf = sf->prev_frame;
+    if (!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(sf->cur_func);
+    if (!js_class_has_bytecode(p->class_id))
+        return NULL;
+    return p->u.func.function_bytecode->realm;
+}
+
 JSValue JS_GetModuleRequests(JSContext *ctx, JSModuleDef *m)
 {
     JSValue arr, str;
