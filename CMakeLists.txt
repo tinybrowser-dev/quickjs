@@ -51,6 +51,7 @@ xoption(QJS_ENABLE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
 xoption(QJS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 xoption(QJS_ENABLE_GC_STRESS "Force a full GC before every allocation (GC stress test)" OFF)
 xoption(QJS_ENABLE_REF_COUNT_SATURATION "Pin reference counts at INT_MAX instead of overflowing (leaks the object)" OFF)
+xoption(QJS_ENABLE_NAPI "Enable Node-API (experimental)" OFF)
 # build only the engine library, no threads, Atomics or quickjs-libc
 xoption(QJS_FREERTOS "Build the qjs library for FreeRTOS" ${qjs__freertos_default})
 if(QJS_FREERTOS AND QJS_ENABLE_INSTALL)
@@ -322,6 +323,12 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
 endif()
 endif()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+    # malloc_usable_size is in libjemalloc
+    set(CMAKE_REQUIRED_LIBRARIES jemalloc)
+    list(APPEND qjs_libs jemalloc)
+endif()
+
 add_library(qjs ${qjs_sources})
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 target_include_directories(qjs PUBLIC
@@ -590,6 +597,9 @@ if (QJS_ENABLE_INSTALL)
         SOVERSION ${QJS_VERSION_MAJOR}
     )
     install(FILES quickjs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if(QJS_ENABLE_NAPI)
+        install(FILES js_native_api.h js_native_api_types.h node_api.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    endif()
     if(QJS_BUILD_LIBC)
         install(FILES quickjs-libc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     endif()

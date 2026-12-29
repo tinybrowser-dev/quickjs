@@ -10,6 +10,9 @@
 #endif
 #include "quickjs.h"
 #include "quickjs-libc.h"
+#ifdef QJS_ENABLE_NAPI
+#include "js_native_api.h"
+#endif
 #include "cutils.h"
 
 static JSRuntime *new_runtime(void)
@@ -1194,6 +1197,51 @@ static void dom_exception_added_twice(void)
     JS_FreeCString(ctx, s);
     JS_FreeValue(ctx, ret);
 
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void dom_exception_multiple_contexts(void)
+{
+    JSContext *ctxs[2];
+    JSValue ret;
+    int i;
+
+    JSRuntime *rt = new_runtime();
+    for (i = 0; i < 2; i++)
+        ctxs[i] = JS_NewContext(rt);
+    for (i = 0; i < 2; i++) {
+        ret = eval(ctxs[i], "try { atob('a') } catch (e) { "
+                            "  e instanceof DOMException && "
+                            "  e.name === 'InvalidCharacterError' }");
+        assert(JS_IsBool(ret));
+        assert(true == JS_ToBool(ctxs[i], ret));
+        JS_FreeValue(ctxs[i], ret);
+    }
+    for (i = 0; i < 2; i++)
+        JS_FreeContext(ctxs[i]);
+    JS_FreeRuntime(rt);
+}
+
+static void new_dom_exception(void)
+{
+    JSValue global, obj, ret;
+
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    obj = JS_NewDOMException(ctx, "AbortError", "%s %d", "test", 42);
+    assert(!JS_IsException(obj));
+    assert(!JS_HasException(ctx));
+    assert(JS_IsError(obj));
+    global = JS_GetGlobalObject(ctx);
+    assert(1 == JS_SetPropertyStr(ctx, global, "e", obj));
+    JS_FreeValue(ctx, global);
+    ret = eval(ctx, "e instanceof DOMException && e.name === 'AbortError' && "
+                    "e.message === 'test 42' && e.code === 20 && "
+                    "typeof e.stack === 'string'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret) == true);
+    JS_FreeValue(ctx, ret);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
@@ -3468,6 +3516,221 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+#ifdef QJS_ENABLE_NAPI
+static char go_baton[] = "go baton";
+
+static napi_value go_callback(napi_env env, napi_callback_info info)
+{
+    size_t argc;
+    napi_value argv[4];
+    napi_value this_arg;
+    void *data;
+    argc = countof(argv);
+    assert(napi_ok == napi_get_cb_info(env, info, &argc, argv,
+                                       &this_arg, &data));
+    assert(argc == 3);
+    assert(data == (void *)go_baton);
+    napi_value result;
+    assert(napi_ok == napi_create_string_utf8(env, "ok", 2, &result));
+    return result;
+}
+
+static JSContext *napi_ctx;
+static int napi_finalizer_calls;
+
+static void napi_finalizer(napi_env env, void *data, void *hint)
+{
+    napi_value v;
+    assert(data == (void *)go_baton);
+    assert(napi_ok == napi_create_object(env, &v));
+    napi_finalizer_calls++;
+}
+
+static napi_value napi_init(napi_env env, napi_value exports)
+{
+    JSContext *ctx = napi_ctx;
+    {
+        typedef struct {
+            napi_valuetype typ;
+            const char source[16];
+        } Entry;
+        static const Entry entries[] = {
+            {napi_undefined,    "undefined"},
+            {napi_null,         "null"},
+            {napi_boolean,      "true"},
+            {napi_boolean,      "false"},
+            {napi_number,       "42"},
+            {napi_number,       "13.37"},
+            {napi_string,       "''"},
+            {napi_symbol,       "Symbol('')"},
+            {napi_object,       "Object()"},
+            {napi_function,     "Function()"},
+            {napi_bigint,       "42n"},
+        };
+        const Entry *e;
+        for (e = entries; e < endof(entries); e++) {
+            napi_handle_scope scope;
+            assert(napi_ok == napi_open_handle_scope(env, &scope));
+            napi_value script;
+            assert(napi_ok == napi_create_string_utf8(env, e->source,
+                                                      strlen(e->source),
+                                                      &script));
+            napi_value result;
+            assert(napi_ok == napi_run_script(env, script, &result));
+            napi_valuetype typ;
+            assert(napi_ok == napi_typeof(env, result, &typ));
+            assert(typ == e->typ);
+            assert(napi_ok == napi_close_handle_scope(env, scope));
+            assert(JS_IsUninitialized(JS_GetException(ctx)));
+        }
+    }
+    {
+        napi_handle_scope scope;
+        napi_value result;
+        assert(napi_ok == napi_open_handle_scope(env, &scope));
+        {
+            napi_value obj;
+            napi_escapable_handle_scope inner;
+            assert(napi_ok == napi_open_escapable_handle_scope(env, &inner));
+            assert(napi_ok == napi_create_array(env, &obj));
+            assert(napi_ok == napi_escape_handle(env, inner, obj, &result));
+            assert(napi_ok == napi_close_escapable_handle_scope(env, inner));
+        }
+        bool ok;
+        assert(napi_ok == napi_is_array(env, result, &ok));
+        assert(ok);
+        assert(napi_ok == napi_close_handle_scope(env, scope));
+        assert(JS_IsUninitialized(JS_GetException(ctx)));
+    }
+    {
+        napi_handle_scope scope;
+        assert(napi_ok == napi_open_handle_scope(env, &scope));
+        napi_value global;
+        assert(napi_ok == napi_get_global(env, &global));
+        napi_property_descriptor d = {
+            .utf8name   = "go",
+            .method     = go_callback,
+            .data       = go_baton,
+        };
+        assert(napi_ok == napi_define_properties(env, global, 1, &d));
+        static const char source[] = "go(1,2,3)";
+        napi_value script;
+        assert(napi_ok == napi_create_string_utf8(env, source, strlen(source),
+                                                  &script));
+        napi_value result;
+        assert(napi_ok == napi_run_script(env, script, &result));
+        napi_valuetype typ;
+        assert(napi_ok == napi_typeof(env, result, &typ));
+        assert(typ == napi_string);
+        assert(napi_ok == napi_close_handle_scope(env, scope));
+        assert(JS_IsUninitialized(JS_GetException(ctx)));
+    }
+    {
+        // still alive when the context is freed
+        napi_value global, obj;
+        assert(napi_ok == napi_get_global(env, &global));
+        assert(napi_ok == napi_create_object(env, &obj));
+        assert(napi_ok == napi_wrap(env, obj, go_baton, napi_finalizer, NULL,
+                                    NULL));
+        assert(napi_ok == napi_set_named_property(env, global, "obj", obj));
+    }
+    return exports;
+}
+
+static void napi(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    napi_ctx = ctx;
+    JSValue exports = JS_NewNapiAddon(ctx, napi_init);
+    assert(JS_IsObject(exports));
+    JS_FreeValue(ctx, exports);
+    // finalizers run when the embedder drops its last reference, that's
+    // long before the context is actually freed
+    JS_DupContext(ctx);
+    JS_FreeContext(ctx);
+    assert(0 == napi_finalizer_calls);
+    JS_FreeContext(ctx);
+    assert(1 == napi_finalizer_calls);
+    JS_FreeRuntime(rt);
+    assert(1 == napi_finalizer_calls);
+}
+
+static napi_value napi_hello(napi_env env, napi_callback_info info)
+{
+    napi_value result;
+    assert(napi_ok == napi_create_int32(env, 42, &result));
+    return result;
+}
+
+static napi_value napi_init2(napi_env env, napi_value exports)
+{
+    napi_property_descriptor d = {
+        .utf8name   = "hello",
+        .method     = napi_hello,
+    };
+    napi_value obj;
+    assert(napi_ok == napi_define_properties(env, exports, 1, &d));
+    assert(napi_ok == napi_create_object(env, &obj));
+    assert(napi_ok == napi_wrap(env, obj, go_baton, napi_finalizer, NULL,
+                                NULL));
+    assert(napi_ok == napi_set_named_property(env, exports, "obj", obj));
+    return exports;
+}
+
+// an addon doesn't keep its context alive after the embedder has freed it
+static void napi_context_lifetime(void)
+{
+    static const char source[] = "f = globalThis.addon.hello; f()";
+    JSMemoryUsage before, during, after;
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &before);
+    JSContext *ctx2 = JS_NewContext(rt);
+    JSValue exports = JS_NewNapiAddon(ctx2, napi_init2);
+    assert(JS_IsObject(exports));
+    // make the addon's function reachable from the other context
+    assert(JS_SetPropertyStr(ctx, global, "addon", exports) > 0);
+    JSValue ret = eval(ctx, source);
+    int32_t v = 0;
+    assert(0 == JS_ToInt32(ctx, &v, ret));
+    assert(42 == v);
+    JS_ComputeMemoryUsage(rt, &during);
+    napi_finalizer_calls = 0;
+    JS_FreeContext(ctx2);
+    assert(1 == napi_finalizer_calls);
+    ret = eval(ctx, "try { f() } catch (e) { e instanceof TypeError }");
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    ret = eval(ctx, "delete globalThis.addon; delete globalThis.f");
+    assert(JS_IsBool(ret));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    // most of what the second context used is back
+    assert(during.memory_used_size > before.memory_used_size);
+    assert(after.memory_used_size - before.memory_used_size <
+           (during.memory_used_size - before.memory_used_size) / 2);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(1 == napi_finalizer_calls);
+}
+#else // QJS_ENABLE_NAPI
+static void napi(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue exports = JS_NewNapiAddon(ctx, NULL);
+    assert(JS_IsException(exports));
+    JSValue exc = JS_GetException(ctx);
+    assert(JS_IsError(exc));
+    JS_FreeValue(ctx, exc);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+#endif // QJS_ENABLE_NAPI
+
 int main(void)
 {
     cfunctions();
@@ -3493,6 +3756,8 @@ int main(void)
     dump_memory_usage();
     new_errors();
     dom_exception_added_twice();
+    dom_exception_multiple_contexts();
+    new_dom_exception();
     large_allocation_accounting();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
@@ -3529,5 +3794,9 @@ int main(void)
     new_context_creates_no_atoms();
     read_obj_rom_data();
     embedder_clocks();
+    napi();
+#ifdef QJS_ENABLE_NAPI
+    napi_context_lifetime();
+#endif
     return 0;
 }

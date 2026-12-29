@@ -31,6 +31,15 @@ usage: qjs [options] [file [args]]
 -q  --quit         just instantiate the interpreter and quit
 ```
 
+When `qjs` is built with [Node-API](./building#node-api) support, the
+`--napi` option adds a global `napi(path)` function. It loads the addon
+at `path` and returns its exports:
+
+```js
+const addon = napi("./build/hello.so")
+print(addon.hello())
+```
+
 The following dump flags are supported:
 
 ```
@@ -64,7 +73,7 @@ alongside the binary.
 $ qjs -c app.js -o app --exe qjs
 ```
 
-The resulting `app` binary will have the same runtime dependencies as the `qjs` binary. This is acomplished
+The resulting `app` binary will have the same runtime dependencies as the `qjs` binary. This is accomplished
 by compiling the target JavaScript file to bytecode and adding it a copy of the executable, with a little
 trailer to help locate it. `--exe` expects the absolute path to `qjs`, e.g., `~/bin/qjs` or `$HOME/bin/qjs`.
 
