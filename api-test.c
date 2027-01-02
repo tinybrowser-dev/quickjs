@@ -1475,10 +1475,12 @@ static int gop_get_own_property(JSContext *ctx, JSPropertyDescriptor *desc,
         return -1;
     if (!strcmp(name, "answer")) {
         found = 1;
-        *desc = (JSPropertyDescriptor){
-            .value = JS_NewInt32(ctx, 42),
-            .flags = JS_PROP_C_W_E | JS_PROP_HAS_VALUE,
-        };
+        if (desc) {
+            *desc = (JSPropertyDescriptor){
+                .value = JS_NewInt32(ctx, 42),
+                .flags = JS_PROP_C_W_E | JS_PROP_HAS_VALUE,
+            };
+        }
     }
     JS_FreeCString(ctx, name);
     return found;
