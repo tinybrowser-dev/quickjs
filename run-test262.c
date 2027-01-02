@@ -396,6 +396,8 @@ static int add_test_file(const char *filename)
     namelist_t *lp = &test_list;
     if (js__has_suffix(filename, ".js") && !js__has_suffix(filename, "_FIXTURE.js"))
         namelist_add(lp, NULL, filename);
+    if (js__has_suffix(filename, ".wast"))
+        namelist_add(lp, NULL, filename);
     return 0;
 }
 
@@ -1362,6 +1364,17 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
     ret_promise = ((eval_flags & JS_EVAL_TYPE_MODULE) != 0);
     tls->async_done = 0; /* counter of "Test262:AsyncTestComplete" messages */
 
+    if (local) {
+        JSValue s = JS_NewString(ctx, filename);
+        if (JS_IsException(s))
+            return -1;
+        JSValue g = JS_GetGlobalObject(ctx);
+        ret = JS_SetPropertyStr(ctx, g, "__filename", s);
+        JS_FreeValue(ctx, g);
+        if (ret < 0)
+            return -1;
+    }
+
     start = get_clock_ms();
     res_val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
 
@@ -1827,6 +1840,60 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
     return ret;
 }
 
+// WebAssembly spec tests: harnessdir/wast.js turns the .wast script
+// into calls to the JS API.
+static int run_wast_test(ThreadLocalStorage *tls, const char *filename,
+                         int *msec)
+{
+    static const char script[] = "runWast(wastSource)";
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue global, val;
+    size_t buf_len;
+    char *buf;
+    int ret;
+
+    rt = new_runtime();
+    if (rt == NULL)
+        fatal(1, "JS_NewRuntime failure");
+    JS_SetDumpFlags(rt, JS_DUMP_LEAKS);
+    JS_SetRuntimeOpaque(rt, tls);
+    ctx = JS_NewContext(rt);
+    if (ctx == NULL) {
+        JS_FreeRuntime(rt);
+        fatal(1, "JS_NewContext failure");
+    }
+    JS_SetRuntimeInfo(rt, filename);
+    ret = -2;
+    global = JS_GetGlobalObject(ctx);
+    val = JS_GetPropertyStr(ctx, global, "WebAssembly");
+    JS_FreeValue(ctx, val);
+    if (JS_IsUndefined(val)) { // if QJS_ENABLE_WASM=OFF
+        atomic_inc(&test_skipped);
+        goto done;
+    }
+    add_helpers(ctx);
+    if (eval_file(ctx, harness_dir ? harness_dir : "tests", "wast.js",
+                  JS_EVAL_TYPE_GLOBAL)) {
+        fatal(1, "error including wast.js for %s", filename);
+    }
+    buf = load_file(filename, &buf_len);
+    JS_SetPropertyStr(ctx, global, "wastSource",
+                      JS_NewStringLen(ctx, buf, buf_len));
+    free(buf);
+    ret = eval_buf(ctx, script, sizeof(script) - 1, filename, true, false,
+                   NULL, JS_EVAL_TYPE_GLOBAL, false, msec);
+    ret = (ret != 0);
+    atomic_inc(&test_count);
+    if (ret)
+        atomic_inc(&test_failed);
+done:
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return ret;
+}
+
 int run_test(ThreadLocalStorage *tls, const char *filename, int *msec)
 {
     char harnessbuf[1024];
@@ -1842,6 +1909,9 @@ int run_test(ThreadLocalStorage *tls, const char *filename, int *msec)
     bool track_promise_rejections = false;
     bool can_block;
     namelist_t include_list = { 0 }, *ip = &include_list;
+
+    if (js__has_suffix(filename, ".wast"))
+        return run_wast_test(tls, filename, msec);
 
     is_nostrict = is_onlystrict = is_negative = is_async = is_module = skip = false;
     can_block = true;

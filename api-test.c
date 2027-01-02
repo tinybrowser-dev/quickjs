@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1243,6 +1244,69 @@ static void new_dom_exception(void)
     assert(JS_ToBool(ctx, ret) == true);
     JS_FreeValue(ctx, ret);
     JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void quota_exceeded_error(void)
+{
+    // not static, NAN is not a constant expression with some Windows SDKs
+    const struct {
+        double quota, requested;
+        const char *expected;
+    } tests[] = {
+        { -1, -1, "QuotaExceededError null null" },
+        { 10, -1, "QuotaExceededError 10 null" },
+        { -1, 0, "QuotaExceededError null 0" },
+        { 10, 10.5, "QuotaExceededError 10 10.5" },
+        { 10, 9, "RangeError undefined undefined" },
+        { NAN, -1, "TypeError undefined undefined" },
+        { -1, INFINITY, "TypeError undefined undefined" },
+    };
+    JSValue fun, exc, ret;
+    JSContext *ctxs[2];
+    JSContext *ctx;
+    const char *s;
+    size_t i, k;
+
+    JSRuntime *rt = new_runtime();
+    ctxs[0] = JS_NewContext(rt);
+    ctxs[1] = JS_NewContext(rt);
+    for (k = 0; k < countof(ctxs); k++) {
+        ctx = ctxs[k];
+        fun = eval(ctx, "(e => (e instanceof globalThis[e.name]) && "
+                        "`${e.name} ${e.quota} ${e.requested}`)");
+        assert(JS_IsFunction(ctx, fun));
+        for (i = 0; i < countof(tests); i++) {
+            ret = JS_ThrowQuotaExceededError(ctx, tests[i].quota,
+                                             tests[i].requested, "%s", "test");
+            assert(JS_IsException(ret));
+            exc = JS_GetException(ctx);
+            assert(JS_IsError(exc));
+            ret = JS_Call(ctx, fun, JS_UNDEFINED, 1, (JSValueConst *)&exc);
+            JS_FreeValue(ctx, exc);
+            s = JS_ToCString(ctx, ret);
+            assert(s);
+            assert(!strcmp(s, tests[i].expected));
+            JS_FreeCString(ctx, s);
+            JS_FreeValue(ctx, ret);
+        }
+        JS_FreeValue(ctx, fun);
+        ret = JS_NewQuotaExceededError(ctx, 1, 2, "test %d", 42);
+        assert(JS_IsError(ret));
+        assert(!JS_HasException(ctx));
+        s = JS_ToCString(ctx, ret);
+        assert(s);
+        assert(!strcmp(s, "QuotaExceededError: test 42"));
+        JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, ret);
+        // does *not* create a QuotaExceededError instance
+        ret = JS_NewDOMException(ctx, "QuotaExceededError", "test");
+        exc = JS_GetPropertyStr(ctx, ret, "quota");
+        assert(JS_IsUndefined(exc));
+        JS_FreeValue(ctx, ret);
+    }
+    JS_FreeContext(ctxs[0]);
+    JS_FreeContext(ctxs[1]);
     JS_FreeRuntime(rt);
 }
 
@@ -3516,6 +3580,25 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+// https://github.com/quickjs-ng/quickjs/issues/2043
+static void regexp_greedy_loop_memory(void)
+{
+    static const char code[] =
+        "[/<([^]*)>/, /<(.*)>/, /<([^<]*)>/, /<(x+)>/, /<(x{2,})>/]"
+        ".every(re => re.exec(text)[1].length === 1e6)";
+    JSMemoryUsage stats;
+
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    assert_js(ctx, "var text = '<' + 'x'.repeat(1e6) + '>'; true");
+    JS_ComputeMemoryUsage(rt, &stats);
+    // room for the 1 MB capture but not for a backtracking state per character
+    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + 4 * 1024 * 1024);
+    assert_js(ctx, code);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 #ifdef QJS_ENABLE_NAPI
 static char go_baton[] = "go baton";
 
@@ -3731,6 +3814,118 @@ static void napi(void)
 }
 #endif // QJS_ENABLE_NAPI
 
+static void webassembly_intrinsic(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+
+#ifdef QJS_ENABLE_WASM
+    ret = eval(ctx, "typeof WebAssembly === 'object'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    JS_FreeContext(ctx);
+    ctx = JS_NewContextRaw(rt);
+    assert(0 == JS_AddIntrinsicBaseObjects(ctx));
+    assert(0 == JS_AddIntrinsicEval(ctx));
+    ret = eval(ctx, "typeof WebAssembly === 'undefined'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    assert(0 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = eval(ctx, "typeof WebAssembly === 'object'");
+#else
+    assert(-1 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = JS_GetException(ctx);
+    assert(JS_IsError(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, "typeof WebAssembly === 'undefined'");
+#endif
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void webassembly_interrupts(void)
+{
+#ifdef QJS_ENABLE_WASM
+    // (memory 1)
+    // (func $r (export "r") (param i32)
+    //   (if (local.get 0)
+    //     (then
+    //       (call $r (i32.sub (local.get 0) (i32.const 1)))
+    //       (call $r (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "fill") (param i32)
+    //   (loop
+    //     (memory.fill (i32.const 0) (i32.const 0) (i32.const 65536))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "spin")
+    //   (loop (br 0)))
+    //
+    // (func $g (param i32)
+    //   (local.set 0 (i32.eqz ... (local.get 0))))
+    // (func (export "big") (param i32) (local i32)
+    //   (loop
+    //     (local.set 1 (i32.eqz ... (local.get 1)))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "calls") (param i32)
+    //   (loop
+    //     (call $g (local.get 0))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    static const char setup_code[] =
+        "Object.assign(globalThis, new WebAssembly.Instance("
+        "  new WebAssembly.Module(new Uint8Array(["
+        "    0,0x61,0x73,0x6D,1,0,0,0,1,8,2,0x60,1,0x7F,0,0x60,0,0,3,4,3,0,0,"
+        "    1,5,3,1,0,1,7,0x13,3,1,0x72,0,0,4,0x66,0x69,0x6C,0x6C,0,1,4,"
+        "    0x73,0x70,0x69,0x6E,0,2,0x0A,0x39,3,0x15,0,0x20,0,4,0x40,0x20,0,"
+        "    0x41,1,0x6B,0x10,0,0x20,0,0x41,1,0x6B,0x10,0,0x0B,0x0B,0x19,0,3,"
+        "    0x40,0x41,0,0x41,0,0x41,0x80,0x80,4,0xFC,0x0B,0,0x20,0,0x41,1,"
+        "    0x6B,0x22,0,0x0D,0,0x0B,0x0B,7,0,3,0x40,0x0C,0,0x0B,0x0B"
+        "  ]))).exports);"
+        "const eqz = Array(8192).fill(0x45);"
+        "Object.assign(globalThis, new WebAssembly.Instance("
+        "  new WebAssembly.Module(new Uint8Array(["
+        "    0,0x61,0x73,0x6D,1,0,0,0,1,5,1,0x60,1,0x7F,0,3,4,3,0,0,0,7,0x0F,"
+        "    2,3,0x62,0x69,0x67,0,1,5,0x63,0x61,0x6C,0x6C,0x73,0,2,0x0A,0xB2,"
+        "    0x80,1,3,0x86,0x40,0,0x20,0,...eqz,0x21,0,0x0B,0x94,0x40,1,1,"
+        "    0x7F,3,0x40,0x20,1,...eqz,0x21,1,0x20,0,0x41,1,0x6B,0x22,0,0x0D,"
+        "    0,0x0B,0x0B,0x12,0,3,0x40,0x20,0,0x10,0,0x20,0,0x41,1,0x6B,0x22,"
+        "    0,0x0D,0,0x0B,0x0B"
+        "  ]))).exports)";
+    static const char *const tests[] = {
+        // the catch must not see the interrupt
+        "try { spin() } catch (e) {}",
+        // code without long-running loops must not run unchecked either
+        "r(20)",        // no loops, two million calls
+        "fill(5000)",   // too few iterations for the loop alone
+        // nor long stretches of code without loops or calls
+        "big(5000)",    // 8192 instructions in the loop
+        "calls(5000)",  // 8192 instructions in the callee
+    };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+    int time;
+    size_t i;
+
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_SetInterruptHandler(rt, timeout_interrupt_handler, &time);
+    for (i = 0; i < countof(tests); i++) {
+        time = 0;
+        ret = eval(ctx, tests[i]);
+        assert(time > MAX_TIME);
+        assert(JS_IsException(ret));
+        ret = JS_GetException(ctx);
+        assert(JS_IsUncatchableError(ret));
+        JS_FreeValue(ctx, ret);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#endif
+}
+
 int main(void)
 {
     cfunctions();
@@ -3758,6 +3953,7 @@ int main(void)
     dom_exception_added_twice();
     dom_exception_multiple_contexts();
     new_dom_exception();
+    quota_exceeded_error();
     large_allocation_accounting();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
@@ -3791,6 +3987,7 @@ int main(void)
     random_bytes();
     reseed_random();
     regexp_class_strings_bytecode();
+    regexp_greedy_loop_memory();
     new_context_creates_no_atoms();
     read_obj_rom_data();
     embedder_clocks();
@@ -3798,5 +3995,7 @@ int main(void)
 #ifdef QJS_ENABLE_NAPI
     napi_context_lifetime();
 #endif
+    webassembly_intrinsic();
+    webassembly_interrupts();
     return 0;
 }

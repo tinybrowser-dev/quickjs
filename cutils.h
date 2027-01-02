@@ -36,6 +36,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -115,9 +116,6 @@ extern "C" {
 #  define __maybe_unused __attribute__((unused))
 #endif
 
-#ifndef offsetof
-#define offsetof(type, field) ((size_t) &((type *)0)->field)
-#endif
 #ifndef countof
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
 #ifndef endof
@@ -303,9 +301,17 @@ static inline int ctz32(unsigned int a)
 static inline int ctz64(uint64_t a)
 {
 #if defined(_MSC_VER) && !defined(__clang__)
+#if INTPTR_MAX == INT64_MAX
     unsigned long index;
     _BitScanForward64(&index, a);
     return index;
+#else
+    if ((unsigned)a) {
+        return ctz32((unsigned)a);
+    } else {
+        return ctz32((unsigned)(a >> 32)) + 32;
+    }
+#endif
 #else
     return __builtin_ctzll(a);
 #endif
